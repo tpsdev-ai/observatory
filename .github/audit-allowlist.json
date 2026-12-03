@@ -1,0 +1,142 @@
+{
+  "policy": {
+    "maxLifetimeDaysBySeverity": {
+      "critical": 14,
+      "high": 60,
+      "moderate": 90,
+      "low": 180
+    }
+  },
+  "entries": [
+    {
+      "ghsa": "GHSA-83w8-p2f5-377r",
+      "package": "@fastify/static",
+      "severity": "high",
+      "class": "vendor-pinned",
+      "sources": ["bun"],
+      "approvedBy": "tps-observatory-rework",
+      "introducedBy": "harper -> @fastify/static",
+      "reason": "Transitive dependency of pinned harper 5.3.6 (matching @tpsdev-ai/flair 0.63.1). Observatory does not import @fastify/static; its own static UI server uses a boot-time canonical allowlist Map.",
+      "added": "2026-12-03",
+      "expires": "2027-01-16",
+      "removeWhen": "harper moves to @fastify/static >=10.1.2 and observatory upgrades its harper pin alongside flair."
+    },
+    {
+      "ghsa": "GHSA-8pvw-jcv7-9cmj",
+      "package": "@fastify/static",
+      "severity": "moderate",
+      "class": "vendor-pinned",
+      "sources": ["bun"],
+      "approvedBy": "tps-observatory-rework",
+      "introducedBy": "harper -> @fastify/static",
+      "reason": "Transitive dependency of pinned harper 5.3.6 (matching @tpsdev-ai/flair 0.63.1). Observatory does not import @fastify/static.",
+      "added": "2026-12-03",
+      "expires": "2027-01-16",
+      "removeWhen": "harper moves to @fastify/static >=10.1.2 and observatory upgrades its harper pin alongside flair."
+    },
+    {
+      "ghsa": "GHSA-rv73-9c8w-jp4c",
+      "package": "validate.js",
+      "severity": "moderate",
+      "class": "no-patch-published",
+      "sources": ["bun"],
+      "approvedBy": "tps-observatory-rework",
+      "introducedBy": "harper -> validate.js",
+      "reason": "Exact pin of harper 5.3.6; no patched release of validate.js has been published (latest is 0.13.1). Observatory never imports validate.js.",
+      "added": "2026-12-03",
+      "expires": "2027-01-16",
+      "removeWhen": "validate.js publishes a fixed release and harper updates, or harper drops validate.js."
+    },
+    {
+      "ghsa": "GHSA-528h-pc64-c93x",
+      "package": "stream-json",
+      "severity": "moderate",
+      "class": "vendor-pinned",
+      "sources": ["bun"],
+      "approvedBy": "tps-observatory-rework",
+      "introducedBy": "harper -> stream-json",
+      "reason": "Transitive pin of harper 5.3.6 (stream-json 1.9.1). Observatory does not import stream-json.",
+      "added": "2026-12-03",
+      "expires": "2027-01-16",
+      "removeWhen": "harper ships a release resolving stream-json > 3.6.0."
+    },
+    {
+      "ghsa": "GHSA-mjw6-4jj6-33hc",
+      "package": "stream-json",
+      "severity": "moderate",
+      "class": "vendor-pinned",
+      "sources": ["bun"],
+      "approvedBy": "tps-observatory-rework",
+      "introducedBy": "harper -> stream-json",
+      "reason": "Transitive pin of harper 5.3.6 (stream-json 1.9.1). Observatory does not import stream-json.",
+      "added": "2026-12-03",
+      "expires": "2027-01-16",
+      "removeWhen": "harper ships a release resolving stream-json >= 3.6.0."
+    },
+    {
+      "ghsa": "GHSA-hqr4-qq8f-hg3x",
+      "package": "stream-json",
+      "severity": "moderate",
+      "class": "vendor-pinned",
+      "sources": ["bun"],
+      "approvedBy": "tps-observatory-rework",
+      "introducedBy": "harper -> stream-json",
+      "reason": "Transitive pin of harper 5.3.6 (stream-json 1.9.1). Observatory does not import stream-json.",
+      "added": "2026-12-03",
+      "expires": "2027-01-16",
+      "removeWhen": "harper ships a release resolving stream-json > 3.5.0."
+    },
+    {
+      "ghsa": "GHSA-3g3m-2fjr-6pw4",
+      "package": "glob",
+      "severity": "moderate",
+      "class": "vendor-pinned",
+      "sources": ["bun"],
+      "approvedBy": "tps-observatory-rework",
+      "introducedBy": "harper -> @fastify/static -> glob",
+      "reason": "Transitive dependency of harper 5.3.6 via @fastify/static. Observatory does not import glob.",
+      "added": "2026-12-03",
+      "expires": "2027-01-16",
+      "removeWhen": "harper's transitive @fastify/static resolves a patched glob release."
+    },
+    {
+      "ghsa": "GHSA-qxr8-q827-836c",
+      "package": "glob",
+      "severity": "moderate",
+      "class": "vendor-pinned",
+      "sources": ["bun"],
+      "approvedBy": "tps-observatory-rework",
+      "introducedBy": "harper -> @fastify/static -> glob",
+      "reason": "Transitive dependency of harper 5.3.6 via @fastify/static. Observatory does not import glob.",
+      "added": "2026-12-03",
+      "expires": "2027-01-16",
+      "removeWhen": "harper's transitive @fastify/static resolves a patched glob release."
+    },
+    {
+      "ghsa": "GHSA-g3hv-75wg-m249",
+      "package": "minimatch",
+      "severity": "moderate",
+      "class": "vendor-pinned",
+      "sources": ["bun"],
+      "approvedBy": "tps-observatory-rework",
+      "introducedBy": "harper -> @fastify/static -> glob -> minimatch",
+      "reason": "Transitive dependency of harper 5.3.6 via @fastify/static -> glob. Observatory does not import minimatch.",
+      "added": "2026-12-03",
+      "expires": "2027-01-16",
+      "removeWhen": "harper's transitive @fastify/static resolves a patched minimatch release."
+    },
+    {
+      "ghsa": "GHSA-c859-jr93-m5j4",
+      "package": "minimatch",
+      "severity": "moderate",
+      "class": "vendor-pinned",
+      "sources": ["bun"],
+      "approvedBy": "tps-observatory-rework",
+      "introducedBy": "harper -> @fastify/static -> glob -> minimatch",
+      "reason": "Transitive dependency of harper 5.3.6 via @fastify/static -> glob. Observatory does not import minimatch.",
+      "added": "2026-12-03",
+      "expires": "2027-01-16",
+      "removeWhen": "harper's transitive @fastify/static resolves a patched minimatch release."
+    }
+  ]
+}
