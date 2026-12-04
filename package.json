@@ -44,6 +44,7 @@
   "overrides": {
     "joi": "17.13.9",
     "systeminformation": "5.33.16",
+    "tar": "8.1.2",
     "ws": "8.23.0"
   }
 }
