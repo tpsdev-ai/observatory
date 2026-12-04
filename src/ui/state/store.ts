@@ -133,23 +133,18 @@ export function navigateTab(tab: ActiveTab): void {
   void refreshTabData(tab);
 }
 
+let overviewGen = 0;
+let agentsGen = 0;
+let memoryGen = 0;
+let messagesGen = 0;
+let activityGen = 0;
+let federationGen = 0;
+
 export async function bootConsole(): Promise<void> {
   loadingBootSig.value = true;
+  let sess: SessionState;
   try {
-    const sess = await api.get<SessionState>("/auth/session");
-    const epoch = applySessionState(sess);
-    if (sess.authenticated && sess.mapped) {
-      const [caps, ov] = await Promise.all([
-        api.get<Capabilities>("/capabilities"),
-        api.get<OverviewPayload>("/overview"),
-      ]);
-      if (epoch !== sessionEpoch) return;
-      capabilitiesSig.value = caps;
-      overviewSig.value = ov;
-      agentsSig.value = ov.roster;
-      eventsSig.value = ov.recentEvents;
-      lastSyncAtSig.value = new Date().toLocaleTimeString();
-    }
+    sess = await api.get<SessionState>("/auth/session");
   } catch (err) {
     const msg = err instanceof ApiError ? err.message : "Failed to connect to Observatory API";
     applySessionState({
@@ -160,6 +155,33 @@ export async function bootConsole(): Promise<void> {
       providers: [],
       basePath,
     });
+    loadingBootSig.value = false;
+    return;
+  }
+
+  const epoch = applySessionState(sess);
+  if (!sess.authenticated || !sess.mapped) {
+    loadingBootSig.value = false;
+    return;
+  }
+
+  const gen = ++overviewGen;
+  try {
+    const [caps, ov] = await Promise.all([
+      api.get<Capabilities>("/capabilities"),
+      api.get<OverviewPayload>("/overview"),
+    ]);
+    if (epoch !== sessionEpoch || gen !== overviewGen) return;
+    capabilitiesSig.value = caps;
+    overviewSig.value = ov;
+    agentsSig.value = ov.roster;
+    eventsSig.value = ov.recentEvents;
+    lastSyncAtSig.value = new Date().toLocaleTimeString();
+  } catch (err) {
+    if (epoch !== sessionEpoch) return;
+    // Keep the accepted session so the operator can retry without being bounced to the login gate.
+    const msg = err instanceof Error ? err.message : "Failed to load initial console overview";
+    pushToast("error", msg);
   } finally {
     loadingBootSig.value = false;
   }
@@ -168,8 +190,9 @@ export async function bootConsole(): Promise<void> {
 export async function refreshOverview(): Promise<void> {
   if (!principalSig.value) return;
   const epoch = sessionEpoch;
+  const gen = ++overviewGen;
   const ov = await api.get<OverviewPayload>("/overview");
-  if (epoch !== sessionEpoch) return;
+  if (epoch !== sessionEpoch || gen !== overviewGen) return;
   overviewSig.value = ov;
   agentsSig.value = ov.roster;
   eventsSig.value = ov.recentEvents;
@@ -179,11 +202,12 @@ export async function refreshOverview(): Promise<void> {
 export async function refreshAgents(): Promise<void> {
   if (!principalSig.value) return;
   const epoch = sessionEpoch;
+  const gen = ++agentsGen;
   const [agentsRes, credsRes] = await Promise.all([
     api.get<{ agents: readonly Agent[] }>("/agents"),
     api.get<{ credentials: readonly Credential[] }>("/credentials"),
   ]);
-  if (epoch !== sessionEpoch) return;
+  if (epoch !== sessionEpoch || gen !== agentsGen) return;
   agentsSig.value = agentsRes.agents;
   credentialsSig.value = credsRes.credentials;
   lastSyncAtSig.value = new Date().toLocaleTimeString();
@@ -222,26 +246,28 @@ export async function refreshMemoryBank(filters?: {
 }): Promise<void> {
   if (!principalSig.value) return;
   const epoch = sessionEpoch;
+  const gen = ++memoryGen;
+  const isCurrent = () => epoch === sessionEpoch && gen === memoryGen;
   const tasks: Promise<unknown>[] = [
     api.get<{ memories: readonly Memory[] }>("/memories", filters).then((r) => {
-      if (epoch === sessionEpoch) memoriesSig.value = r.memories;
+      if (isCurrent()) memoriesSig.value = r.memories;
     }),
     api.get<{ entries: readonly SoulEntry[] }>("/soul").then((r) => {
-      if (epoch === sessionEpoch) soulEntriesSig.value = r.entries;
+      if (isCurrent()) soulEntriesSig.value = r.entries;
     }),
     api.get<{ skills: readonly SkillAssignment[] }>("/skills").then((r) => {
-      if (epoch === sessionEpoch) skillsSig.value = r.skills;
+      if (isCurrent()) skillsSig.value = r.skills;
     }),
   ];
   if (isAdminSig.value) {
     tasks.push(
       api.get<{ candidates: readonly MemoryCandidate[] }>("/candidates").then((r) => {
-        if (epoch === sessionEpoch) candidatesSig.value = r.candidates;
+        if (isCurrent()) candidatesSig.value = r.candidates;
       }),
     );
   }
   await Promise.all(tasks);
-  if (epoch !== sessionEpoch) return;
+  if (!isCurrent()) return;
   lastSyncAtSig.value = new Date().toLocaleTimeString();
 }
 
@@ -250,8 +276,9 @@ export async function refreshMessages(
 ): Promise<void> {
   if (!principalSig.value) return;
   const epoch = sessionEpoch;
+  const gen = ++messagesGen;
   const res = await api.get<{ messages: readonly RelayMessage[] }>("/messages", { box });
-  if (epoch !== sessionEpoch) return;
+  if (epoch !== sessionEpoch || gen !== messagesGen) return;
   messagesSig.value = res.messages;
   lastSyncAtSig.value = new Date().toLocaleTimeString();
 }
@@ -259,11 +286,12 @@ export async function refreshMessages(
 export async function refreshActivity(): Promise<void> {
   if (!principalSig.value) return;
   const epoch = sessionEpoch;
+  const gen = ++activityGen;
   const [evRes, wsRes] = await Promise.all([
     api.get<{ events: readonly OrgEvent[] }>("/events"),
     api.get<{ workspaces: readonly WorkspaceState[] }>("/workspaces"),
   ]);
-  if (epoch !== sessionEpoch) return;
+  if (epoch !== sessionEpoch || gen !== activityGen) return;
   eventsSig.value = evRes.events;
   workspacesSig.value = wsRes.workspaces;
   lastSyncAtSig.value = new Date().toLocaleTimeString();
@@ -272,11 +300,12 @@ export async function refreshActivity(): Promise<void> {
 export async function refreshFederation(): Promise<void> {
   if (!isAdminSig.value) return;
   const epoch = sessionEpoch;
+  const gen = ++federationGen;
   const [fed, inst] = await Promise.all([
     api.get<FederationPayload>("/ops/federation"),
     api.get<InstancePayload>("/ops/instance"),
   ]);
-  if (epoch !== sessionEpoch) return;
+  if (epoch !== sessionEpoch || gen !== federationGen) return;
   federationSig.value = fed;
   instanceSig.value = inst;
   lastSyncAtSig.value = new Date().toLocaleTimeString();

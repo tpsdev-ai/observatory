@@ -77,12 +77,23 @@ export class MemoryHarperTable implements SyncLogReadOnlyTable {
 
   async *search(query?: FlairSearchQuery): AsyncIterable<LooseRecord> {
     if (this.failReads) throw new Error("Simulated Harper table scan failure");
-    let count = 0;
+    const matched: LooseRecord[] = [];
     for (const row of this.rows.values()) {
       if (!matchesQuery(row, query)) continue;
-      yield structuredClone(row);
-      count += 1;
-      if (query?.limit !== undefined && count >= query.limit) break;
+      matched.push(structuredClone(row));
+    }
+    if (query?.sort?.attribute) {
+      const attr = query.sort.attribute;
+      const desc = query.sort.descending === true;
+      matched.sort((a, b) => {
+        const av = String(a[attr] ?? "");
+        const bv = String(b[attr] ?? "");
+        return desc ? bv.localeCompare(av) : av.localeCompare(bv);
+      });
+    }
+    const sliced = query?.limit !== undefined ? matched.slice(0, query.limit) : matched;
+    for (const row of sliced) {
+      yield row;
     }
   }
 }
@@ -246,6 +257,9 @@ function buildMockFlairServer(
       if (!canReadMemory(row, auth)) return jsonResponse(404, { error: "not_found" });
       return row;
     }
+    static async getRecordCount() {
+      return { recordCount: tables.Memory.rows.size };
+    }
     static async search(query?: FlairSearchQuery, ctx?: FlairCallContext) {
       const auth = readCtxAuth(ctx);
       const rows = await collectTable(tables.Memory, query);
@@ -261,14 +275,16 @@ function buildMockFlairServer(
       if (!auth.isAdmin && agentId !== auth.agentId) {
         return jsonResponse(403, { error: "forbidden" });
       }
-      const visibility = body.visibility ?? "shared";
+      const durability = body.durability ?? "standard";
+      const defaultVis =
+        durability === "permanent" || durability === "persistent" ? "shared" : "private";
+      const visibility = body.visibility ?? defaultVis;
       if (visibility !== "shared" && visibility !== "private") {
         return jsonResponse(400, {
           error: "invalid_visibility",
           message: `Invalid visibility "${String(visibility)}". Must be "shared" or "private".`,
         });
       }
-      const durability = body.durability ?? "standard";
       if (durability === "ephemeral" && visibility !== "private") {
         return jsonResponse(400, {
           error: "ephemeral_must_be_private",
@@ -1118,6 +1134,7 @@ export function makeOAuthReq(
     readonly secFetchSite?: string;
     readonly host?: string;
     readonly remoteAddress?: string;
+    readonly listenerAddress?: string;
     readonly headers?: Record<string, string>;
     readonly rawBody?: string;
     readonly body?: unknown;
@@ -1147,6 +1164,7 @@ export function makeOAuthReq(
     url,
     headers,
     remoteAddress: opts?.remoteAddress ?? "203.0.113.10",
+    ...(opts?.listenerAddress !== undefined ? { listenerAddress: opts.listenerAddress } : {}),
     session: opts?.oauthUser
       ? {
           id: opts.sessionId ?? `sess_${sessionKey}`,

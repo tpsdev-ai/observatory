@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { AdapterRegistry, buildCapabilities } from "../../src/server/core/adapters.js";
 import {
+  isHarperEnvLoopbackOnly,
   isLoopbackBindHost,
+  isLoopbackPortSpec,
   loadConfig,
   normalizeBasePath,
   parseOAuthProviders,
@@ -29,7 +31,7 @@ describe("Config normalization and validation", () => {
     expect(() => normalizeBasePath("/obs/bad space")).toThrow();
   });
 
-  test("parseOAuthProviders infers configured providers and honors explicit override", () => {
+  test("parseOAuthProviders infers configured providers and preserves exact providerConfigId casing", () => {
     expect(
       parseOAuthProviders({
         OAUTH_GITHUB_CLIENT_ID: "id",
@@ -41,21 +43,29 @@ describe("Config normalization and validation", () => {
 
     expect(
       parseOAuthProviders({
-        OBSERVATORY_OAUTH_PROVIDERS: "okta, github, bad provider!",
+        OBSERVATORY_OAUTH_PROVIDERS: "CorpOkta, github, bad provider!",
       }),
-    ).toEqual(["okta", "github"]);
+    ).toEqual(["CorpOkta", "github"]);
   });
 
-  test("loadConfig requires explicit OBSERVATORY_CSRF_SECRET (>= 32 chars) and validates dev mode options", () => {
-    // Missing CSRF secret must refuse to boot (multi-worker safety)
+  test("loadConfig requires explicit CSRF secret, explicit dev token, and parses Harper host:port loopback binds", () => {
+    const validDevToken = "explicit-shared-dev-token-24-chars-min";
     expect(() => loadConfig({})).toThrow(/OBSERVATORY_CSRF_SECRET/);
     expect(() => loadConfig({ OBSERVATORY_CSRF_SECRET: "too-short" })).toThrow();
     expect(() =>
       loadConfig({
         OBSERVATORY_CSRF_SECRET: TEST_CSRF_SECRET,
         OBSERVATORY_DEV_LOCAL_PRINCIPAL: "../admin",
+        OBSERVATORY_DEV_LOCAL_TOKEN: validDevToken,
       }),
     ).toThrow();
+    // Missing or short explicit OBSERVATORY_DEV_LOCAL_TOKEN must refuse to boot
+    expect(() =>
+      loadConfig({
+        OBSERVATORY_CSRF_SECRET: TEST_CSRF_SECRET,
+        OBSERVATORY_DEV_LOCAL_PRINCIPAL: "alice",
+      }),
+    ).toThrow(/OBSERVATORY_DEV_LOCAL_TOKEN/);
     expect(() =>
       loadConfig({
         OBSERVATORY_CSRF_SECRET: TEST_CSRF_SECRET,
@@ -68,22 +78,34 @@ describe("Config normalization and validation", () => {
       OBSERVATORY_BASE_PATH: "/obs",
       OBSERVATORY_CSRF_SECRET: TEST_CSRF_SECRET,
       OBSERVATORY_DEV_LOCAL_PRINCIPAL: "alice",
-      HTTP_HOST: "127.0.0.1",
+      OBSERVATORY_DEV_LOCAL_TOKEN: validDevToken,
+      HTTP_PORT: "127.0.0.1:9926",
       PRESENCE_IDLE_THRESHOLD_MS: "60000",
       PRESENCE_OFFLINE_THRESHOLD_MS: "300000",
     });
     expect(cfg.basePath).toBe("/obs");
     expect(cfg.devLocalPrincipal).toBe("alice");
-    expect(cfg.devLocalToken?.length).toBeGreaterThanOrEqual(24);
+    expect(cfg.devLocalToken).toBe(validDevToken);
     expect(cfg.devLoopbackListenerOnly).toBe(true);
     expect(cfg.idleThresholdMs).toBe(60_000);
     expect(cfg.offlineThresholdMs).toBe(300_000);
     expect(cfg.csrfSecret).toBe(TEST_CSRF_SECRET);
 
+    // Harper host:port bind parsing (bare port binds :: -> NOT loopback-only)
+    expect(isLoopbackPortSpec("127.0.0.1:9926")).toBe(true);
+    expect(isLoopbackPortSpec("[::1]:9926")).toBe(true);
+    expect(isLoopbackPortSpec("localhost:9926")).toBe(true);
+    expect(isLoopbackPortSpec("9926")).toBe(false);
+    expect(isLoopbackPortSpec("0.0.0.0:9926")).toBe(false);
+    expect(isHarperEnvLoopbackOnly({ HTTP_PORT: "127.0.0.1:9926" })).toBe(true);
+    expect(isHarperEnvLoopbackOnly({ HTTP_PORT: "127.0.0.1:9926", HTTP_SECUREPORT: "9943" })).toBe(
+      false,
+    );
+    expect(isHarperEnvLoopbackOnly({ HTTP_PORT: "9926" })).toBe(false);
     expect(isLoopbackBindHost("127.0.0.1")).toBe(true);
     expect(isLoopbackBindHost("::1")).toBe(true);
+    expect(isLoopbackBindHost("::")).toBe(false);
     expect(isLoopbackBindHost("0.0.0.0")).toBe(false);
-    expect(isLoopbackBindHost(undefined)).toBe(false);
   });
 
   test("loadConfig clamps offlineThresholdMs >= idleThresholdMs when idle threshold exceeds default 600s", () => {

@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { FlairServer } from "@tpsdev-ai/flair";
 import { databases, server } from "harper";
-import { isLoopbackBindHost, loadConfig } from "./core/config.js";
+import { loadConfig } from "./core/config.js";
 import { createConsoleHandler } from "./core/handler.js";
 import { jsonResponse } from "./core/security.js";
 import type { HttpRequestLike, RequestSessionLike } from "./core/types.js";
@@ -37,9 +37,24 @@ interface HarperRawRequest {
     url?: string;
     socket?: {
       remoteAddress?: string;
+      server?: {
+        address?: () => string | { readonly address?: string } | null;
+      };
     };
     headers?: Record<string, string | string[] | undefined>;
   };
+}
+
+function extractListenerAddress(raw: HarperRawRequest): string | undefined {
+  try {
+    const addr = raw._nodeRequest?.socket?.server?.address?.();
+    if (addr && typeof addr === "object" && typeof addr.address === "string") {
+      return addr.address;
+    }
+  } catch {
+    // Ignore address lookup failures; fail closed in auth gate.
+  }
+  return undefined;
 }
 
 function extractFullRequestUrl(raw: HarperRawRequest, basePath: string): string {
@@ -76,21 +91,6 @@ function resolvePackageVersion(): string {
     // Ignore version read failures; fallback below.
   }
   return "0.2.0";
-}
-
-function detectLoopbackOnlyListener(srv: unknown): boolean {
-  // Check explicit Harper server HTTP host binding first, then standard env vars.
-  // Fails closed (false) if host is unset, 0.0.0.0, ::, or non-loopback.
-  const cfgHost = (srv as { config?: { http?: { host?: unknown } } } | null | undefined)?.config
-    ?.http?.host;
-  if (typeof cfgHost === "string" && cfgHost.trim().length > 0) {
-    return isLoopbackBindHost(cfgHost);
-  }
-  const envHost = process.env.HTTP_HOST ?? process.env.HARPER_HTTP_HOST;
-  if (typeof envHost === "string" && envHost.trim().length > 0) {
-    return isLoopbackBindHost(envHost);
-  }
-  return false;
 }
 
 function extractHeaders(raw: HarperRawRequest): Record<string, string | string[] | undefined> {
@@ -231,15 +231,10 @@ function registerHarperComponent(): void {
   const dbs = databases as unknown as { flair?: { SyncLog?: SyncLogReadOnlyTable } };
   const config = loadConfig(process.env, {
     version: resolvePackageVersion(),
-    loopbackListenerOnly: detectLoopbackOnlyListener(srv),
   });
-  if (
-    config.devLocalPrincipal &&
-    config.devLoopbackListenerOnly &&
-    !process.env.OBSERVATORY_DEV_LOCAL_TOKEN
-  ) {
+  if (config.devLocalPrincipal && config.devLoopbackListenerOnly) {
     console.error(
-      `[tps-observatory] local dev-loopback mode armed for non-admin principal "${config.devLocalPrincipal}" (present X-TPS-Dev-Token: ${config.devLocalToken})`,
+      `[tps-observatory] local dev-loopback mode armed for non-admin principal "${config.devLocalPrincipal}" (requires configured OBSERVATORY_DEV_LOCAL_TOKEN).`,
     );
   }
 
@@ -273,6 +268,7 @@ function registerHarperComponent(): void {
         url: extractFullRequestUrl(rawReq, config.basePath),
         headers,
         remoteAddress: rawReq._nodeRequest?.socket?.remoteAddress ?? rawReq.ip,
+        listenerAddress: extractListenerAddress(rawReq),
         session: rawReq.session,
         rawBody,
         body: rawReq.data,

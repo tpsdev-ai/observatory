@@ -90,6 +90,7 @@ export interface HttpRequestLike {
   readonly url: string;
   readonly headers: Readonly<Record<string, string | string[] | undefined>>;
   readonly remoteAddress?: string;
+  readonly listenerAddress?: string;
   readonly session?: RequestSessionLike;
   readonly rawBody?: string | Uint8Array | null;
   readonly body?: unknown;
@@ -373,7 +374,7 @@ export type MemoryDurability = "permanent" | "persistent" | "standard" | "epheme
 
 export interface CreateMemoryInput {
   readonly content: string;
-  readonly visibility: MemoryVisibility;
+  readonly visibility?: MemoryVisibility;
   readonly durability: MemoryDurability;
   readonly tags: readonly string[];
 }
@@ -508,12 +509,6 @@ export interface FlairGateway extends AuthLookupStore {
   ): Promise<MemoryCandidateDto | null>;
 
   listSoul(caller: ConsolePrincipal, agentId?: string): Promise<readonly SoulEntryDto[]>;
-  upsertSoulEntry(
-    caller: ConsolePrincipal,
-    targetAgentId: string,
-    key: string,
-    value: string,
-  ): Promise<SoulEntryDto>;
 
   listSkills(caller: ConsolePrincipal, agentId?: string): Promise<readonly SkillAssignmentDto[]>;
 

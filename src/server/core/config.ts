@@ -1,5 +1,3 @@
-import { randomBytes } from "node:crypto";
-
 export interface ObservatoryConfig {
   readonly basePath: string;
   readonly oauthProviders: readonly string[];
@@ -21,6 +19,39 @@ const LOOPBACK_BIND_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 export function isLoopbackBindHost(raw: string | undefined): boolean {
   if (!raw) return false;
   return LOOPBACK_BIND_HOSTS.has(raw.trim().toLowerCase());
+}
+
+/**
+ * Harper 5.3.6 binds TCP ports via `HTTP_PORT` / `HTTP_SECUREPORT` using
+ * `host:port` syntax (threadServer.js:398-408). A bare numeric port like `9926`
+ * binds `{ host: '::', port: 9926 }` (all interfaces — NOT loopback-only).
+ * Returns true iff the spec carries an explicit loopback host (`127.0.0.1`,
+ * `::1`, `[::1]`, or `localhost`) and a valid numeric port.
+ */
+export function isLoopbackPortSpec(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  const lastColon = trimmed.lastIndexOf(":");
+  if (lastColon <= 0) return false;
+  const host = trimmed.slice(0, lastColon).replace(/[[\]]/g, "");
+  const port = Number(trimmed.slice(lastColon + 1));
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) return false;
+  return isLoopbackBindHost(host);
+}
+
+/**
+ * Verify Harper's configured HTTP/HTTPS listeners are exclusively loopback-bound.
+ * Fails closed (false) if no port spec is configured or if any configured HTTP
+ * or HTTPS port binds a non-loopback or wildcard interface.
+ */
+export function isHarperEnvLoopbackOnly(
+  env: Readonly<Record<string, string | undefined>>,
+): boolean {
+  const specs = [env.HTTP_PORT, env.HTTP_SECUREPORT]
+    .map((v) => v?.trim())
+    .filter((v): v is string => Boolean(v && v.length > 0));
+  if (specs.length === 0) return false;
+  return specs.every((spec) => isLoopbackPortSpec(spec));
 }
 
 /**
@@ -48,7 +79,8 @@ export function parseOAuthProviders(env: Readonly<Record<string, string | undefi
   if (explicit) {
     const out: string[] = [];
     for (const part of explicit.split(",")) {
-      const p = part.trim().toLowerCase();
+      // Preserve exact providerConfigId casing (matching @harperfast/oauth and Flair XAA).
+      const p = part.trim();
       if (p && VALID_PROVIDER.test(p) && !out.includes(p)) {
         out.push(p);
       }
@@ -123,25 +155,20 @@ export function loadConfig(
     throw new Error(`Invalid OBSERVATORY_DEV_LOCAL_PRINCIPAL: "${rawDevPrincipal}"`);
   }
 
+  // Require one explicit shared dev token across all Harper workers whenever
+  // dev-loopback mode is enabled — never generate per-worker tokens or log secrets.
   let devLocalToken: string | null = null;
   if (rawDevPrincipal) {
     const explicitDevToken = env.OBSERVATORY_DEV_LOCAL_TOKEN?.trim();
-    if (explicitDevToken !== undefined && explicitDevToken.length > 0) {
-      if (explicitDevToken.length < 24) {
-        throw new Error(
-          "OBSERVATORY_DEV_LOCAL_TOKEN must be at least 24 characters when explicitly set",
-        );
-      }
-      devLocalToken = explicitDevToken;
-    } else {
-      devLocalToken = randomBytes(24).toString("base64url");
+    if (!explicitDevToken || explicitDevToken.length < 24) {
+      throw new Error(
+        "OBSERVATORY_DEV_LOCAL_TOKEN is required (at least 24 characters) whenever OBSERVATORY_DEV_LOCAL_PRINCIPAL is set",
+      );
     }
+    devLocalToken = explicitDevToken;
   }
 
-  const envBindHost = env.HTTP_HOST ?? env.HARPER_HTTP_HOST;
-  const devLoopbackListenerOnly =
-    opts.loopbackListenerOnly ??
-    (envBindHost !== undefined ? isLoopbackBindHost(envBindHost) : false);
+  const devLoopbackListenerOnly = opts.loopbackListenerOnly ?? isHarperEnvLoopbackOnly(env);
 
   const idleThresholdMs = parsePositiveInt(
     env.PRESENCE_IDLE_THRESHOLD_MS,

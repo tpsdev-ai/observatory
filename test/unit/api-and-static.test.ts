@@ -242,6 +242,69 @@ describe("BFF API functional flows", () => {
     // 11. Pass-through outside /obs/api
     expect(await route(nathanReq("GET", "/Memory/"))).toBeNull();
   });
+
+  test("omitting visibility lets Flair apply durability-keyed defaults, getAgentDetail surfaces storage errors, and federation SyncLogs sort before truncating", async () => {
+    const harness = createTestFlairHarness();
+    const route = createApiRouter({
+      config: harness.config,
+      flair: harness.gateway,
+      now: () => harness.nowMs,
+    });
+    const nathanOAuth = { providerUserId: TEST_UID.nathan, username: "heskew" };
+    const csrf = mintCsrfToken(harness.config.csrfSecret, `sess_${TEST_UID.nathan}`);
+    const nathanReq = (method: string, url: string, body?: unknown) =>
+      makeOAuthReq(method, url, { oauthUser: nathanOAuth, csrfToken: csrf, body });
+
+    // Standard durability with omitted visibility -> Flair defaults to "private"
+    const stdRes = mustResponse(
+      await route(
+        nathanReq("POST", "/obs/api/memories", {
+          content: "Standard memory with no explicit visibility",
+          durability: "standard",
+        }),
+      ),
+    );
+    expect(stdRes.status).toBe(201);
+    expect(parseBody<{ memory: { visibility: string } }>(stdRes).memory.visibility).toBe("private");
+
+    // Permanent durability with omitted visibility -> Flair defaults to "shared"
+    const permRes = mustResponse(
+      await route(
+        nathanReq("POST", "/obs/api/memories", {
+          content: "Permanent memory with no explicit visibility",
+          durability: "permanent",
+        }),
+      ),
+    );
+    expect(permRes.status).toBe(201);
+    expect(parseBody<{ memory: { visibility: string } }>(permRes).memory.visibility).toBe("shared");
+
+    // Federation overview sorts SyncLog descending BEFORE truncating to 60 rows
+    for (let i = 1; i <= 75; i++) {
+      await harness.tables.SyncLog.put({
+        id: `sync_bulk_${String(i).padStart(3, "0")}`,
+        peerId: "peer_spoke_1",
+        direction: "pull",
+        recordCount: i,
+        skippedCount: 0,
+        status: "success",
+        createdAt: `2026-12-03T18:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`,
+      });
+    }
+    const fedRes = mustResponse(await route(nathanReq("GET", "/obs/api/ops/federation")));
+    expect(fedRes.status).toBe(200);
+    const fed = parseBody<{ syncLogs: Array<{ id: string }> }>(fedRes);
+    expect(fed.syncLogs).toHaveLength(60);
+    // Original sync_1 (19:50) is newest, followed by sync_bulk_075 (18:01:15)
+    expect(fed.syncLogs[0]?.id).toBe("sync_1");
+    expect(fed.syncLogs[1]?.id).toBe("sync_bulk_075");
+
+    // getAgentDetail propagates genuine sub-query failures instead of hiding them as empty arrays
+    harness.tables.WorkspaceState.failReads = true;
+    const detailFail = mustResponse(await route(nathanReq("GET", "/obs/api/agents/flint")));
+    expect(detailFail.status).toBe(500);
+    harness.tables.WorkspaceState.failReads = false;
+  });
 });
 
 describe("Hardened static asset server", () => {

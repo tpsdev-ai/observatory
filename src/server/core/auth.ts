@@ -1,4 +1,4 @@
-import type { ObservatoryConfig } from "./config.js";
+import { isLoopbackBindHost, type ObservatoryConfig } from "./config.js";
 import { isLoopbackRequest, verifyDevLocalToken } from "./security.js";
 import type {
   AuthLookupStore,
@@ -96,9 +96,9 @@ type OAuthIdentityExtraction =
 /**
  * Extract the immutable OAuth identity pair from a verified `@harperfast/oauth` session:
  *  - provider: `session.oauth.providerConfigId` (falling back to deprecated `session.oauth.provider`
- *    only when `providerConfigId` is absent; never defaulted to a wildcard).
+ *    only when `providerConfigId` is absent; preserved verbatim with exact case).
  *  - subject: `session.oauthUser.providerUserId` (stable provider user ID — NEVER mutable
- *    `username`, `login`, or `email`).
+ *    `username`, `login`, or `email`; preserved verbatim without trimming).
  */
 function extractOAuthIdentity(session: RequestSessionLike | undefined): OAuthIdentityExtraction {
   if (!session || (!session.oauth && !session.oauthUser)) {
@@ -112,17 +112,18 @@ function extractOAuthIdentity(session: RequestSessionLike | undefined): OAuthIde
     };
   }
 
-  const rawProvider =
-    (typeof session.oauth?.providerConfigId === "string" &&
-      session.oauth.providerConfigId.trim()) ||
-    (typeof session.oauth?.provider === "string" && session.oauth.provider.trim()) ||
-    "";
-  const provider = rawProvider.toLowerCase();
+  const provider =
+    typeof session.oauth?.providerConfigId === "string" &&
+    session.oauth.providerConfigId.trim().length > 0
+      ? session.oauth.providerConfigId
+      : typeof session.oauth?.provider === "string" && session.oauth.provider.trim().length > 0
+        ? session.oauth.provider
+        : "";
 
   const rawUserId = session.oauthUser?.providerUserId;
   const subject =
-    typeof rawUserId === "string"
-      ? rawUserId.trim()
+    typeof rawUserId === "string" && rawUserId.trim().length > 0
+      ? rawUserId
       : typeof rawUserId === "number" && Number.isFinite(rawUserId)
         ? String(rawUserId)
         : "";
@@ -159,21 +160,18 @@ export function selectActiveIdpMapping(
   | { readonly kind: "ambiguous"; readonly principalIds: readonly string[] }
   | { readonly kind: "inactive"; readonly status: string }
   | { readonly kind: "none" } {
-  const normalizedProvider = provider.trim().toLowerCase();
-  const normalizedSubject = subject.trim();
-  if (!normalizedProvider || !normalizedSubject) {
+  if (provider.length === 0 || provider.trim().length === 0 || subject.length === 0) {
     return { kind: "none" };
   }
 
-  // Require BOTH a non-blank idpProvider matching the OAuth providerConfigId AND
-  // exact idpSubject match. A credential with blank/missing idpProvider NEVER matches.
+  // Exact verbatim comparison matching Flair's resources/XAA.ts:205-256:
+  // no case-folding or trimming so mixed-case providerConfigIds cannot collide.
   const matching = creds.filter((c) => {
     if (c.kind !== "idp") return false;
-    const credSub = typeof c.idpSubject === "string" ? c.idpSubject.trim() : "";
-    if (credSub !== normalizedSubject) return false;
-    const credProvider =
-      typeof c.idpProvider === "string" ? c.idpProvider.trim().toLowerCase() : "";
-    return credProvider.length > 0 && credProvider === normalizedProvider;
+    if (typeof c.idpSubject !== "string" || c.idpSubject !== subject) return false;
+    return (
+      typeof c.idpProvider === "string" && c.idpProvider.length > 0 && c.idpProvider === provider
+    );
   });
 
   if (matching.length === 0) {
@@ -182,10 +180,12 @@ export function selectActiveIdpMapping(
 
   const activePrincipals = new Set<string>();
   for (const cred of matching) {
-    const status = typeof cred.status === "string" ? cred.status.trim() : "";
-    const principalId = typeof cred.principalId === "string" ? cred.principalId.trim() : "";
-    if (status === "active" && principalId.length > 0) {
-      activePrincipals.add(principalId);
+    if (
+      cred.status === "active" &&
+      typeof cred.principalId === "string" &&
+      cred.principalId.length > 0
+    ) {
+      activePrincipals.add(cred.principalId);
     }
   }
 
@@ -201,7 +201,7 @@ export function selectActiveIdpMapping(
 
   const first = matching[0];
   const reportedStatus =
-    typeof first?.status === "string" && first.status.trim() ? first.status.trim() : "unknown";
+    typeof first?.status === "string" && first.status.length > 0 ? first.status : "unknown";
   return { kind: "inactive", status: reportedStatus };
 }
 
@@ -209,17 +209,12 @@ export function selectActiveIdpMapping(
  * Single centralized, fail-closed authentication and identity resolution gate.
  *
  * Resolution order:
- *  1. Verified @harperfast/oauth session -> immutable (providerConfigId, providerUserId) ->
+ *  1. Verified @harperfast/oauth session -> exact (providerConfigId, providerUserId) ->
  *     unambiguous active Credential(kind:"idp") -> active Agent (checked with Flair's exact rules).
- *  2. Explicit loopback-only local dev mode (ONLY when OBSERVATORY_DEV_LOCAL_PRINCIPAL is set,
- *     Harper is verified loopback-only, request is direct loopback, per-boot dev token matches,
- *     AND the target principal is active and NOT an admin).
+ *  2. Explicit loopback-only local dev mode (ONLY when OBSERVATORY_DEV_LOCAL_PRINCIPAL and
+ *     OBSERVATORY_DEV_LOCAL_TOKEN are set, Harper listener is verified loopback-only, request is
+ *     direct loopback, token matches, AND the target principal is active and NOT an admin).
  *  3. Otherwise -> 401 unauthenticated.
- *
- * Fail-closed guarantees:
- *  - Storage read failure -> 503 unavailable.
- *  - Unmapped / ambiguous / revoked IdP credential / deactivated principal -> 403 forbidden.
- *  - Admin principal via dev-loopback -> 403 dev_admin_forbidden.
  */
 export async function resolveConsoleAuth(
   req: HttpRequestLike,
@@ -332,13 +327,16 @@ export async function resolveConsoleAuth(
 
   // Explicit loopback-only local development escape hatch (OFF by default).
   // Requires ALL FOUR invariants (tps-flint #6):
-  //   1. Harper HTTP listener is verified loopback-only
+  //   1. Harper HTTP listener is verified loopback-only (env bind spec + live socket address)
   //   2. Request socket + Host are direct loopback with zero forwarding headers
-  //   3. Request presents the per-boot OBSERVATORY_DEV_LOCAL_TOKEN
+  //   3. Request presents the explicit shared OBSERVATORY_DEV_LOCAL_TOKEN
   //   4. Target principal is active and NOT an admin
   if (config.devLocalPrincipal) {
+    const runtimeListenerOk =
+      req.listenerAddress === undefined ? true : isLoopbackBindHost(req.listenerAddress);
     if (
       !config.devLoopbackListenerOnly ||
+      !runtimeListenerOk ||
       !isLoopbackRequest(req) ||
       !verifyDevLocalToken(req, config.devLocalToken)
     ) {

@@ -22,8 +22,10 @@ import {
   candidatesSig,
   federationSig,
   memoriesSig,
+  refreshMemoryBank,
   refreshTabData,
   resetPrincipalScopedState,
+  sessionSig,
 } from "../../src/ui/state/store.js";
 import { createTestFlairHarness, makeOAuthReq, TEST_UID } from "../helpers/mock-flair.js";
 
@@ -170,7 +172,7 @@ describe("Adversarial Security Suite — Auth & Fail-Closed Boundaries", () => {
     expect(untrusted?.status).toBe(403);
     expect(bodyText(untrusted)).toContain("missing_stable_subject");
 
-    // 3. Blank or missing idpProvider on a Credential row MUST NEVER match
+    // 3. Blank/missing idpProvider and case-variant/whitespace-padded credentials MUST NEVER match
     expect(
       selectActiveIdpMapping(
         [
@@ -189,11 +191,43 @@ describe("Adversarial Security Suite — Auth & Fail-Closed Boundaries", () => {
             status: "active",
             idpSubject: "sub_123",
           },
+          {
+            id: "cred_case_mismatch",
+            principalId: "nathan",
+            kind: "idp",
+            status: "active",
+            idpProvider: "Corp",
+            idpSubject: "sub_123",
+          },
+          {
+            id: "cred_padded_sub",
+            principalId: "nathan",
+            kind: "idp",
+            status: "active",
+            idpProvider: "corp",
+            idpSubject: " sub_123 ",
+          },
         ],
-        "github",
+        "corp",
         "sub_123",
       ),
     ).toEqual({ kind: "none" });
+    expect(
+      selectActiveIdpMapping(
+        [
+          {
+            id: "cred_exact_case",
+            principalId: "alice",
+            kind: "idp",
+            status: "active",
+            idpProvider: "Corp",
+            idpSubject: "sub_123",
+          },
+        ],
+        "Corp",
+        "sub_123",
+      ),
+    ).toEqual({ kind: "active", principalId: "alice" });
 
     // 4. Ambiguous active IdP mappings across two distinct principals -> 403 ambiguous_identity_mapping
     await harness.tables.Credential.put({
@@ -412,10 +446,25 @@ describe("Adversarial Security Suite — Auth & Fail-Closed Boundaries", () => {
       )?.status,
     ).toBe(401);
 
-    // Direct 127.0.0.1 + localhost + valid header token -> 200
+    // Wildcard live socket bind (:: or 0.0.0.0) -> 401 even if config was loopback
+    expect(
+      (
+        await route(
+          makeOAuthReq("GET", "/obs/api/overview", {
+            remoteAddress: "127.0.0.1",
+            listenerAddress: "::",
+            host: "localhost:9926",
+            devToken: DEV_TOKEN,
+          }),
+        )
+      )?.status,
+    ).toBe(401);
+
+    // Direct 127.0.0.1 + localhost + loopback listenerAddress + valid header token -> 200
     const localOk = await route(
       makeOAuthReq("GET", "/obs/api/overview", {
         remoteAddress: "127.0.0.1",
+        listenerAddress: "127.0.0.1",
         host: "localhost:9926",
         devToken: DEV_TOKEN,
       }),
@@ -426,6 +475,7 @@ describe("Adversarial Security Suite — Auth & Fail-Closed Boundaries", () => {
     const localV6 = await route(
       makeOAuthReq("GET", "/obs/api/overview", {
         remoteAddress: "::1",
+        listenerAddress: "::1",
         host: "[::1]:9926",
         headers: { cookie: `tps_obs_dev_token=${DEV_TOKEN}` },
       }),
@@ -957,6 +1007,110 @@ describe("Adversarial Security Suite — CSRF, Spoofing, Prototype Pollution, Co
       );
       await inFlightNathan;
       expect(memoriesSig.value).toEqual([]);
+    } finally {
+      globalThis.fetch = origFetch;
+      resetPrincipalScopedState();
+    }
+  });
+
+  test("UI store keeps a valid session when initial overview fails and discards superseded same-principal memory refreshes", async () => {
+    const origFetch = globalThis.fetch;
+    resetPrincipalScopedState();
+
+    let memCall = 0;
+    let resolveSlowRefresh!: (res: Response) => void;
+    const slowRefreshPromise = new Promise<Response>((r) => {
+      resolveSlowRefresh = r;
+    });
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/auth/session")) {
+        return new Response(
+          JSON.stringify({
+            authenticated: true,
+            mapped: true,
+            csrfToken: "csrf_alice",
+            providers: ["github"],
+            principal: {
+              id: "alice",
+              name: "Alice",
+              displayName: "Alice",
+              kind: "human",
+              status: "active",
+              admin: false,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/overview")) {
+        return new Response(JSON.stringify({ error: "transient_db_error" }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/memories")) {
+        memCall += 1;
+        if (memCall === 1) return slowRefreshPromise;
+        return new Response(
+          JSON.stringify({
+            memories: [
+              {
+                id: "mem_fresh",
+                agentId: "alice",
+                content: "Fresh post-archive memory list",
+                visibility: "private",
+                durability: "standard",
+                tags: [],
+                archived: false,
+                createdAt: "2026-12-03T20:00:00.000Z",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ entries: [], skills: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      await bootConsole();
+      // Valid session MUST be retained even though /overview returned 500
+      expect(sessionSig.value?.authenticated).toBe(true);
+      expect(sessionSig.value?.mapped).toBe(true);
+      expect(sessionSig.value?.principal?.id).toBe("alice");
+
+      // Start slow refresh A, then faster refresh B under the SAME principal
+      const refreshA = refreshMemoryBank();
+      await refreshMemoryBank();
+      expect(memoriesSig.value.map((m) => m.id)).toEqual(["mem_fresh"]);
+
+      // Late completion of A must NOT overwrite B's fresher data
+      resolveSlowRefresh(
+        new Response(
+          JSON.stringify({
+            memories: [
+              {
+                id: "mem_stale_archived",
+                agentId: "alice",
+                content: "Stale memory from superseded refresh A",
+                visibility: "private",
+                durability: "standard",
+                tags: [],
+                archived: false,
+                createdAt: "2026-12-01T00:00:00.000Z",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+      await refreshA;
+      expect(memoriesSig.value.map((m) => m.id)).toEqual(["mem_fresh"]);
     } finally {
       globalThis.fetch = origFetch;
       resetPrincipalScopedState();

@@ -15,6 +15,16 @@ import {
 import type { Memory } from "../state/types.js";
 
 type SubView = "memories" | "soul" | "candidates" | "skills";
+type MemoryDurability = "standard" | "persistent" | "permanent" | "ephemeral";
+type MemoryVisibility = "shared" | "private";
+
+/**
+ * Matches Flair's `defaultVisibilityForDurability` (`resources/Memory.ts`):
+ * permanent and persistent default to `"shared"`; standard and ephemeral default to `"private"`.
+ */
+function defaultVisibilityForDurability(durability: MemoryDurability): MemoryVisibility {
+  return durability === "permanent" || durability === "persistent" ? "shared" : "private";
+}
 
 export function MemorySoulView() {
   const memories = memoriesSig.value;
@@ -29,23 +39,18 @@ export function MemorySoulView() {
   const [recallResults, setRecallResults] = useState<readonly Memory[] | null>(null);
   const [recalling, setRecalling] = useState(false);
 
-  // Create memory state
+  // Create memory state — initialized from Flair's durability-keyed default ("standard" -> "private")
   const [showWrite, setShowWrite] = useState(false);
   const [memContent, setMemContent] = useState("");
-  const [memVisibility, setMemVisibility] = useState<"shared" | "private">("shared");
-  const [memDurability, setMemDurability] = useState<
-    "standard" | "persistent" | "permanent" | "ephemeral"
-  >("standard");
+  const [memDurability, setMemDurability] = useState<MemoryDurability>("standard");
+  const [memVisibility, setMemVisibility] = useState<MemoryVisibility>(
+    defaultVisibilityForDurability("standard"),
+  );
   const [memTags, setMemTags] = useState("");
 
   // Edit memory state
   const [editingMem, setEditingMem] = useState<Memory | null>(null);
   const [editContent, setEditContent] = useState("");
-
-  // Upsert soul state
-  const [soulKey, setSoulKey] = useState("");
-  const [soulValue, setSoulValue] = useState("");
-  const [soulAgent, setSoulAgent] = useState(selfId);
 
   const visibleMemories = recallResults ?? memories;
 
@@ -121,24 +126,6 @@ export function MemorySoulView() {
     }
   };
 
-  const handleUpsertSoul = async (ev: Event) => {
-    ev.preventDefault();
-    const key = soulKey.trim();
-    if (!key) return;
-    try {
-      await api.put(`/soul/${encodeURIComponent(key)}`, {
-        agentId: isAdmin ? soulAgent.trim() || selfId : selfId,
-        value: soulValue.trim(),
-      });
-      pushToast("success", `Soul entry "${key}" saved`);
-      setSoulKey("");
-      setSoulValue("");
-      await refreshMemoryBank();
-    } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Soul write failed");
-    }
-  };
-
   const handleCandidate = async (id: string, action: "promote" | "reject") => {
     try {
       await api.post(`/candidates/${encodeURIComponent(id)}/${action}`);
@@ -155,7 +142,8 @@ export function MemorySoulView() {
         <div>
           <h1>MEMORY &amp; SOUL BANK</h1>
           <p class="page-subtitle">
-            Semantic recall, scoped memory authoring, persona soul entries, and skill assignments.
+            Semantic recall, scoped memory authoring, read-only soul inspection, and skill
+            assignments.
           </p>
         </div>
         <div class="header-actions">
@@ -262,41 +250,36 @@ export function MemorySoulView() {
                 </div>
                 <div class="field-grid">
                   <div class="field">
-                    <label for="new-mem-vis">VISIBILITY</label>
-                    <select
-                      id="new-mem-vis"
-                      class="select"
-                      value={memVisibility}
-                      onChange={(e) =>
-                        setMemVisibility(
-                          (e.target as HTMLSelectElement).value as "shared" | "private",
-                        )
-                      }
-                    >
-                      <option value="shared">Shared (org-readable)</option>
-                      <option value="private">Private (owner only)</option>
-                    </select>
-                  </div>
-                  <div class="field">
                     <label for="new-mem-dur">DURABILITY</label>
                     <select
                       id="new-mem-dur"
                       class="select"
                       value={memDurability}
                       onChange={(e) => {
-                        const next = (e.target as HTMLSelectElement).value as
-                          | "standard"
-                          | "persistent"
-                          | "permanent"
-                          | "ephemeral";
+                        const next = (e.target as HTMLSelectElement).value as MemoryDurability;
                         setMemDurability(next);
-                        if (next === "ephemeral") setMemVisibility("private");
+                        setMemVisibility(defaultVisibilityForDurability(next));
                       }}
                     >
-                      <option value="standard">Standard</option>
-                      <option value="persistent">Persistent</option>
-                      <option value="permanent">Permanent</option>
+                      <option value="standard">Standard (defaults private)</option>
+                      <option value="persistent">Persistent (defaults shared)</option>
+                      <option value="permanent">Permanent (defaults shared)</option>
                       <option value="ephemeral">Ephemeral (private only)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="new-mem-vis">VISIBILITY</label>
+                    <select
+                      id="new-mem-vis"
+                      class="select"
+                      value={memVisibility}
+                      disabled={memDurability === "ephemeral"}
+                      onChange={(e) =>
+                        setMemVisibility((e.target as HTMLSelectElement).value as MemoryVisibility)
+                      }
+                    >
+                      <option value="private">Private (owner only)</option>
+                      <option value="shared">Shared (org-readable)</option>
                     </select>
                   </div>
                   <div class="field">
@@ -419,83 +402,32 @@ export function MemorySoulView() {
       )}
 
       {sub === "soul" && (
-        <section class="grid-split">
-          <div class="stack-list">
-            {soulEntries.length === 0 ? (
-              <div class="empty-state">NO SOUL ENTRIES RECORDED</div>
-            ) : (
-              soulEntries.map((entry) => (
-                <article key={entry.id} class="panel">
-                  <div class="panel-header">
-                    <span class="mono" style="color: var(--cyan); font-size: 12px;">
-                      {entry.agentId} {"//"} {entry.key}
-                    </span>
-                    <div class="toolbar">
-                      <span class="mono text-dim">{formatRelativeTime(entry.updatedAt)}</span>
-                      {(isAdmin || entry.agentId === selfId) && (
-                        <button
-                          type="button"
-                          class="btn btn-sm"
-                          onClick={() => {
-                            setSoulAgent(entry.agentId);
-                            setSoulKey(entry.key);
-                            setSoulValue(entry.value);
-                          }}
-                        >
-                          LOAD IN EDITOR
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <div class="panel-body item-body">{entry.value}</div>
-                </article>
-              ))
-            )}
-          </div>
-
-          <article class="panel">
+        <section class="stack-list">
+          <div class="panel">
             <div class="panel-header">
-              <h2 class="panel-title">UPSERT SOUL ENTRY</h2>
+              <h2 class="panel-title">SOUL MATRIX (READ-ONLY)</h2>
+              <span class="badge">OPERATOR POLICY</span>
             </div>
-            <form class="panel-body form-stack" onSubmit={(ev) => void handleUpsertSoul(ev)}>
-              {isAdmin && (
-                <div class="field">
-                  <label for="soul-agent">TARGET PRINCIPAL</label>
-                  <input
-                    id="soul-agent"
-                    class="input mono"
-                    value={soulAgent}
-                    onInput={(e) => setSoulAgent((e.target as HTMLInputElement).value)}
-                  />
+            <div class="panel-body mono text-dim" style="font-size: 12px;">
+              Flair restricts Soul writes to operator Basic auth or CLI workflows
+              (soul_write_requires_operator). Entries below are displayed read-only.
+            </div>
+          </div>
+          {soulEntries.length === 0 ? (
+            <div class="empty-state">NO SOUL ENTRIES RECORDED</div>
+          ) : (
+            soulEntries.map((entry) => (
+              <article key={entry.id} class="panel">
+                <div class="panel-header">
+                  <span class="mono" style="color: var(--cyan); font-size: 12px;">
+                    {entry.agentId} {"//"} {entry.key}
+                  </span>
+                  <span class="mono text-dim">{formatRelativeTime(entry.updatedAt)}</span>
                 </div>
-              )}
-              <div class="field">
-                <label for="soul-key">SOUL KEY</label>
-                <input
-                  id="soul-key"
-                  class="input mono"
-                  required
-                  placeholder="e.g. voice, principles, operating-rules"
-                  value={soulKey}
-                  onInput={(e) => setSoulKey((e.target as HTMLInputElement).value)}
-                />
-              </div>
-              <div class="field">
-                <label for="soul-value">VALUE</label>
-                <textarea
-                  id="soul-value"
-                  class="textarea"
-                  required
-                  placeholder="Author persona directives..."
-                  value={soulValue}
-                  onInput={(e) => setSoulValue((e.target as HTMLTextAreaElement).value)}
-                />
-              </div>
-              <button type="submit" class="btn btn-primary">
-                SAVE SOUL ENTRY
-              </button>
-            </form>
-          </article>
+                <div class="panel-body item-body">{entry.value}</div>
+              </article>
+            ))
+          )}
         </section>
       )}
 

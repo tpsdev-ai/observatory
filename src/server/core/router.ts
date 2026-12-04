@@ -18,7 +18,6 @@ const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const ALLOWED_VISIBILITIES = new Set(["shared", "private"]);
 const ALLOWED_DURABILITIES = new Set(["permanent", "persistent", "standard", "ephemeral"]);
 const ALLOWED_MESSAGE_BOXES = new Set(["all", "inbox", "sent", "deadletter"]);
-const VALID_SOUL_KEY = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/;
 const VALID_EVENT_KIND = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/;
 
 export interface RouterDependencies {
@@ -372,7 +371,7 @@ export function createApiRouter(deps: RouterDependencies) {
 
         const credential = await flair.linkIdpCredential(caller, {
           principalId: principalId.value,
-          idpProvider: idpProvider.value.toLowerCase(),
+          idpProvider: idpProvider.value,
           idpSubject: idpSubject.value,
           idpEmail: idpEmail.value || undefined,
           label: label.value || undefined,
@@ -503,22 +502,25 @@ export function createApiRouter(deps: RouterDependencies) {
             error: 'durability must be "permanent", "persistent", "standard", or "ephemeral"',
           });
         }
-        const defaultVisibility = durability === "ephemeral" ? "private" : "shared";
-        const visibility = (body.data.visibility ?? defaultVisibility) as string;
-        if (!ALLOWED_VISIBILITIES.has(visibility)) {
-          return jsonResponse(400, { error: 'visibility must be "shared" or "private"' });
-        }
-        if (durability === "ephemeral" && visibility !== "private") {
-          return jsonResponse(400, {
-            error: 'ephemeral memories must have visibility "private"',
-          });
+        let visibility: "shared" | "private" | undefined;
+        if (body.data.visibility !== undefined) {
+          const rawVis = String(body.data.visibility);
+          if (!ALLOWED_VISIBILITIES.has(rawVis)) {
+            return jsonResponse(400, { error: 'visibility must be "shared" or "private"' });
+          }
+          if (durability === "ephemeral" && rawVis !== "private") {
+            return jsonResponse(400, {
+              error: 'ephemeral memories must have visibility "private"',
+            });
+          }
+          visibility = rawVis as "shared" | "private";
         }
         const tagsRes = sanitizeStringArray(body.data.tags, { maxItems: 20, maxItemLen: 48 });
         if (!tagsRes.ok) return jsonResponse(400, { error: `tags: ${tagsRes.error}` });
 
         const created = await flair.createMemory(caller, {
           content: contentRes.value,
-          visibility: visibility as "shared" | "private",
+          ...(visibility !== undefined ? { visibility } : {}),
           durability: durability as "permanent" | "persistent" | "standard" | "ephemeral",
           tags: tagsRes.value,
         });
@@ -632,36 +634,13 @@ export function createApiRouter(deps: RouterDependencies) {
 
       const soulMatch = /^\/soul\/([^/]+)$/.exec(subPath);
       if (soulMatch && method === "PUT") {
-        const key = decodeSegment(soulMatch[1] ?? "");
-        if (!key || !VALID_SOUL_KEY.test(key)) {
-          return jsonResponse(400, { error: "Invalid soul entry key" });
-        }
-        const body = parseJsonBody(req, config.maxBodyBytes);
-        if (!body.ok) return jsonResponse(body.status, { error: body.error, code: "invalid_body" });
-
-        const targetAgentId =
-          typeof body.data.agentId === "string" && body.data.agentId.trim()
-            ? body.data.agentId.trim()
-            : caller.id;
-        if (!isValidIdentifier(targetAgentId)) {
-          return jsonResponse(400, { error: "Invalid target agentId" });
-        }
-        if (targetAgentId !== caller.id && !caller.admin) {
-          return jsonResponse(403, {
-            error: "Cannot modify another principal's soul entries",
-            code: "forbidden",
-          });
-        }
-
-        const valueRes = sanitizeBoundedString(body.data.value, {
-          maxLen: 16_000,
-          multiline: true,
-          required: true,
+        // Flair restricts Soul writes to operator Basic auth or deliberate internal calls
+        // (resources/soul-write-policy.ts); TPS Observatory exposes Soul strictly read-only.
+        return jsonResponse(403, {
+          error:
+            "Soul entries are read-only in TPS Observatory; Flair requires operator credentials for Soul writes.",
+          code: "soul_write_requires_operator",
         });
-        if (!valueRes.ok) return jsonResponse(400, { error: `value: ${valueRes.error}` });
-
-        const entry = await flair.upsertSoulEntry(caller, targetAgentId, key, valueRes.value);
-        return jsonResponse(200, { entry });
       }
 
       if (subPath === "/skills" && method === "GET") {

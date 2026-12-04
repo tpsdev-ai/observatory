@@ -32,16 +32,17 @@ async function findFreePort(): Promise<number> {
   });
 }
 
-async function waitForHttp(url: string, timeoutMs: number, getLog: () => string): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+async function waitForHttp(url: string, deadlineMs: number, getLog: () => string): Promise<void> {
+  while (Date.now() < deadlineMs) {
+    const remaining = deadlineMs - Date.now();
+    if (remaining <= 0) break;
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: AbortSignal.timeout(Math.min(remaining, 5_000)) });
       if (res.status > 0 && res.status < 500) return;
     } catch {
-      // Server still booting
+      // Server still booting or request timed out
     }
-    await new Promise((r) => setTimeout(r, 400));
+    await new Promise((r) => setTimeout(r, Math.min(400, Math.max(50, deadlineMs - Date.now()))));
   }
   throw new Error(`Timed out waiting for Harper at ${url}\n--- HARPER LOG ---\n${getLog()}`);
 }
@@ -417,6 +418,7 @@ describe("Real Harper v5.3.6 + Real @tpsdev-ai/flair@0.63.1 + Real @harperfast/o
       throw new Error("dist/ui/index.html missing — run bun run build before integration tests");
     }
 
+    const hookDeadline = Date.now() + 110_000;
     httpPort = await findFreePort();
     opsPort = await findFreePort();
     baseUrl = `http://127.0.0.1:${httpPort}`;
@@ -428,12 +430,15 @@ describe("Real Harper v5.3.6 + Real @tpsdev-ai/flair@0.63.1 + Real @harperfast/o
     mkdirSync(homeDir, { recursive: true });
     mkdirSync(hdbDir, { recursive: true });
 
+    // Strip any inherited FLAIR_ADMIN_AGENTS so the test controls admin fixtures deterministically.
+    const { FLAIR_ADMIN_AGENTS: _inheritedAdminAgents, ...inheritedEnv } = process.env;
+    const loopbackHttpPortSpec = `127.0.0.1:${httpPort}`;
     const harperEnv = {
-      ...process.env,
+      ...inheritedEnv,
       HOME: homeDir,
       ROOTPATH: hdbDir,
-      HTTP_HOST: "127.0.0.1",
-      HTTP_PORT: String(httpPort),
+      // Real Harper 5.3.6 loopback-only bind syntax (threadServer.js:398-406)
+      HTTP_PORT: loopbackHttpPortSpec,
       HTTP_THREADS: "1",
       OPERATIONSAPI_NETWORK_PORT: String(opsPort),
       AUTHENTICATION_AUTHORIZELOCAL: "false",
@@ -463,8 +468,7 @@ describe("Real Harper v5.3.6 + Real @tpsdev-ai/flair@0.63.1 + Real @harperfast/o
           HARPER_BIN,
           "install",
           `ROOTPATH=${hdbDir}`,
-          `HTTP_HOST=127.0.0.1`,
-          `HTTP_PORT=${httpPort}`,
+          `HTTP_PORT=${loopbackHttpPortSpec}`,
           `HTTP_THREADS=1`,
           `OPERATIONSAPI_NETWORK_PORT=${opsPort}`,
           `AUTHENTICATION_AUTHORIZELOCAL=false`,
@@ -488,18 +492,35 @@ describe("Real Harper v5.3.6 + Real @tpsdev-ai/flair@0.63.1 + Real @harperfast/o
     });
 
     const SKIP_PACKAGES = new Set(["harper", "harper-fabric-embeddings"]);
-    function materializePackages(rootPkgs: readonly string[], destNodeModules: string): void {
-      const seen = new Set<string>();
-      const walk = (pkgName: string): void => {
-        if (seen.has(pkgName) || SKIP_PACKAGES.has(pkgName) || pkgName.startsWith("@types/")) {
-          return;
-        }
-        const srcDir = join(REPO_ROOT, "node_modules", pkgName);
-        const pkgJsonPath = join(srcDir, "package.json");
-        if (!existsSync(pkgJsonPath)) return;
-        seen.add(pkgName);
+    function materializePackages(rootPkgs: readonly string[], destRootNodeModules: string): void {
+      const copied = new Set<string>();
+      const copyPkg = (
+        pkgName: string,
+        parentSrcDir: string | null,
+        parentDstDir: string | null,
+      ): void => {
+        if (SKIP_PACKAGES.has(pkgName) || pkgName.startsWith("@types/")) return;
 
-        const dstDir = join(destNodeModules, pkgName);
+        // Resolve nested package-specific node_modules first (e.g. jwks-rsa/node_modules/jose@4.15.9)
+        // before falling back to root node_modules, preserving the frozen lockfile graph.
+        const nestedSrc = parentSrcDir ? join(parentSrcDir, "node_modules", pkgName) : null;
+        const useNested = Boolean(nestedSrc && existsSync(join(nestedSrc, "package.json")));
+        const srcDir =
+          useNested && nestedSrc ? nestedSrc : join(REPO_ROOT, "node_modules", pkgName);
+        const pkgJsonPath = join(srcDir, "package.json");
+        if (!existsSync(pkgJsonPath)) {
+          throw new Error(
+            `Required runtime dependency "${pkgName}" missing package.json at ${pkgJsonPath}`,
+          );
+        }
+
+        const dstDir =
+          useNested && parentDstDir
+            ? join(parentDstDir, "node_modules", pkgName)
+            : join(destRootNodeModules, pkgName);
+        if (copied.has(dstDir)) return;
+        copied.add(dstDir);
+
         mkdirSync(join(dstDir, ".."), { recursive: true });
         cpSync(srcDir, dstDir, { recursive: true, dereference: true });
 
@@ -507,10 +528,10 @@ describe("Real Harper v5.3.6 + Real @tpsdev-ai/flair@0.63.1 + Real @harperfast/o
           dependencies?: Record<string, string>;
         };
         for (const dep of Object.keys(pkg.dependencies ?? {})) {
-          walk(dep);
+          copyPkg(dep, srcDir, dstDir);
         }
       };
-      for (const rootPkg of rootPkgs) walk(rootPkg);
+      for (const rootPkg of rootPkgs) copyPkg(rootPkg, null, null);
     }
 
     // 2. Mount REAL @tpsdev-ai/flair (which also mounts REAL @harperfast/oauth),
@@ -557,16 +578,27 @@ describe("Real Harper v5.3.6 + Real @tpsdev-ai/flair@0.63.1 + Real @harperfast/o
       logs += String(d);
     });
 
-    await waitForHttp(`${baseUrl}/obs/api/auth/session`, 60_000, () => logs);
+    // Reserve at least 15s for seeding + failure diagnostics within the 120s hook budget.
+    const readyDeadline = Math.min(Date.now() + 90_000, hookDeadline - 15_000);
+    await waitForHttp(`${baseUrl}/obs/api/auth/session`, readyDeadline, () => {
+      const hdbLogPath = join(hdbDir, "log", "hdb.log");
+      const hdbLog = existsSync(hdbLogPath) ? readFileSync(hdbLogPath, "utf8").slice(-5000) : "";
+      return `${logs}\n--- HDB.LOG ---\n${hdbLog}`;
+    });
 
-    // 4. Trigger seed on real Flair tables
-    const seedDeadline = Date.now() + 15_000;
+    // 4. Trigger seed on real Flair tables within the remaining shared hook budget.
+    const seedDeadline = Math.min(Date.now() + 15_000, hookDeadline);
     let seededOk = false;
     let lastSeedStatus = 0;
     let lastSeedBody = "";
     while (Date.now() < seedDeadline) {
+      const remaining = seedDeadline - Date.now();
+      if (remaining <= 0) break;
       try {
-        const seedRes = await fetch(`${baseUrl}/__test/seed`, { method: "POST" });
+        const seedRes = await fetch(`${baseUrl}/__test/seed`, {
+          method: "POST",
+          signal: AbortSignal.timeout(Math.min(remaining, 5_000)),
+        });
         lastSeedStatus = seedRes.status;
         lastSeedBody = await seedRes.text();
         if (seedRes.status === 200) {
@@ -579,7 +611,9 @@ describe("Real Harper v5.3.6 + Real @tpsdev-ai/flair@0.63.1 + Real @harperfast/o
       } catch (err) {
         lastSeedBody = String(err);
       }
-      await new Promise((r) => setTimeout(r, 300));
+      await new Promise((r) =>
+        setTimeout(r, Math.min(300, Math.max(50, seedDeadline - Date.now()))),
+      );
     }
     if (!seededOk) {
       const hdbLogPath = join(hdbDir, "log", "hdb.log");
@@ -588,7 +622,7 @@ describe("Real Harper v5.3.6 + Real @tpsdev-ai/flair@0.63.1 + Real @harperfast/o
         `Real Flair seed failed (status=${lastSeedStatus} body=${lastSeedBody})\n--- LOGS ---\n${logs}\n--- HDB.LOG ---\n${hdbLog}`,
       );
     }
-  }, 90_000);
+  }, 120_000);
 
   afterAll(async () => {
     if (child && !child.killed) {
@@ -647,6 +681,12 @@ describe("Real Harper v5.3.6 + Real @tpsdev-ai/flair@0.63.1 + Real @harperfast/o
       },
     });
     expect(proxiedDev.status).toBe(401);
+
+    // Same /obs/api/overview endpoint succeeds with the same token and no forwarding header
+    const directDevOverview = await fetch(`${baseUrl}/obs/api/overview`, {
+      headers: { "X-TPS-Dev-Token": TEST_DEV_TOKEN },
+    });
+    expect(directDevOverview.status).toBe(200);
 
     const directDevSess = await fetch(`${baseUrl}/obs/api/auth/session`, {
       headers: { "X-TPS-Dev-Token": TEST_DEV_TOKEN },
@@ -746,7 +786,7 @@ describe("Real Harper v5.3.6 + Real @tpsdev-ai/flair@0.63.1 + Real @harperfast/o
     expect(aliceMsgsText).not.toContain("LIVE_ADMIN_ONLY_RELAY_MSG");
     expect(aliceMsgsText).toContain("Hello Alice on live Flair relay");
 
-    // Alice writes a memory via REAL flair.as("alice").memory.write -> Flair validates visibility & stamps provenance
+    // Alice writes a memory via REAL flair.as("alice").memory.write -> Flair validates visibility & defaults standard to private
     const badVis = await fetch(`${baseUrl}/obs/api/memories`, {
       method: "POST",
       headers: {
@@ -758,6 +798,25 @@ describe("Real Harper v5.3.6 + Real @tpsdev-ai/flair@0.63.1 + Real @harperfast/o
       body: JSON.stringify({ content: "invalid org vis", visibility: "org" }),
     });
     expect(badVis.status).toBe(400);
+
+    const aliceDefaultVisWrite = await fetch(`${baseUrl}/obs/api/memories`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: aliceCookie,
+        Origin: baseUrl,
+        "X-TPS-CSRF": aliceSess.csrfToken,
+      },
+      body: JSON.stringify({
+        content: "Alice standard memory with omitted visibility defaults to private in Flair",
+        durability: "standard",
+      }),
+    });
+    expect(aliceDefaultVisWrite.status).toBe(201);
+    const aliceDefaultCreated = (await aliceDefaultVisWrite.json()) as {
+      memory: { visibility: string };
+    };
+    expect(aliceDefaultCreated.memory.visibility).toBe("private");
 
     const aliceWrite = await fetch(`${baseUrl}/obs/api/memories`, {
       method: "POST",
@@ -821,7 +880,7 @@ describe("Real Harper v5.3.6 + Real @tpsdev-ai/flair@0.63.1 + Real @harperfast/o
     expect(nathanSess.principal.id).toBe("nathan");
     expect(nathanSess.principal.admin).toBe(true);
 
-    // Mutating without CSRF -> 403
+    // Mutating without CSRF -> 403 with CSRF-specific code
     const noCsrf = await fetch(`${baseUrl}/obs/api/memories`, {
       method: "POST",
       headers: {
@@ -832,12 +891,26 @@ describe("Real Harper v5.3.6 + Real @tpsdev-ai/flair@0.63.1 + Real @harperfast/o
       body: JSON.stringify({ content: "missing csrf" }),
     });
     expect(noCsrf.status).toBe(403);
+    expect(((await noCsrf.json()) as { code?: string }).code).toBe("csrf_failed");
 
-    // Nathan reads credentials — tokenHash MUST NEVER leak
-    const nathanCredsText = await (
-      await fetch(`${baseUrl}/obs/api/credentials`, { headers: { Cookie: nathanCookie } })
-    ).text();
+    // Nathan reads credentials — verify credential IS returned and tokenHash NEVER leaks
+    const nathanCredsRes = await fetch(`${baseUrl}/obs/api/credentials`, {
+      headers: { Cookie: nathanCookie },
+    });
+    expect(nathanCredsRes.status).toBe(200);
+    const nathanCredsText = await nathanCredsRes.text();
+    const nathanCreds = JSON.parse(nathanCredsText) as { credentials: Array<{ id: string }> };
+    expect(nathanCreds.credentials.some((c) => c.id === "cred_tok_nathan_secret")).toBe(true);
     expect(nathanCredsText).not.toContain("LIVE_SUPER_SECRET_TOKEN_HASH");
+
+    // Nathan reads admin instance overview (using getRecordCount() fast path)
+    const instRes = await fetch(`${baseUrl}/obs/api/ops/instance`, {
+      headers: { Cookie: nathanCookie },
+    });
+    expect(instRes.status).toBe(200);
+    const instData = (await instRes.json()) as { counts: { memories: number; messages: number } };
+    expect(instData.counts.memories).toBeGreaterThanOrEqual(2);
+    expect(instData.counts.messages).toBeGreaterThanOrEqual(2);
 
     // Nathan acks his message via REAL Flair MessageAck resource
     const ackRes = await fetch(`${baseUrl}/obs/api/messages/msg_live_nathan/ack`, {
@@ -871,7 +944,7 @@ describe("Real Harper v5.3.6 + Real @tpsdev-ai/flair@0.63.1 + Real @harperfast/o
       "promoted",
     );
 
-    // Soul write routes through REAL Flair Soul resource -> Flair enforces soul_write_requires_operator (403)
+    // Soul is read-only in console (respecting Flair's soul_write_requires_operator policy)
     const soulWrite = await fetch(`${baseUrl}/obs/api/soul/principles`, {
       method: "PUT",
       headers: {
@@ -883,6 +956,9 @@ describe("Real Harper v5.3.6 + Real @tpsdev-ai/flair@0.63.1 + Real @harperfast/o
       body: JSON.stringify({ value: "Should be gated by Flair soul write policy" }),
     });
     expect(soulWrite.status).toBe(403);
+    expect(((await soulWrite.json()) as { code?: string }).code).toBe(
+      "soul_write_requires_operator",
+    );
 
     // Raw wire-level path traversal probe -> 400 or 404, never leaks package.json
     const rawTrav = await new Promise<{ status: number; body: string }>((resolveReq, rejectReq) => {
