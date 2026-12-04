@@ -42,10 +42,13 @@ export type AuthVerdict =
       readonly status: 403;
       readonly code:
         | "unmapped_identity"
+        | "ambiguous_identity_mapping"
+        | "missing_stable_subject"
         | "credential_inactive"
         | "principal_not_found"
         | "principal_deactivated"
-        | "dev_auth_refused";
+        | "dev_auth_refused"
+        | "dev_admin_forbidden";
       readonly message: string;
       readonly oauthProvider?: string;
       readonly oauthSubject?: string;
@@ -58,6 +61,8 @@ export type AuthVerdict =
     };
 
 export interface OAuthSessionUser {
+  readonly providerUserId?: string | number;
+  readonly provider?: string;
   readonly username?: string;
   readonly login?: string;
   readonly sub?: string;
@@ -71,7 +76,10 @@ export interface RequestSessionLike {
   readonly sessionId?: string;
   readonly oauthUser?: OAuthSessionUser;
   readonly oauth?: {
+    readonly providerConfigId?: string;
+    readonly providerType?: string;
     readonly provider?: string;
+    readonly authTrust?: string;
     readonly expiresAt?: number;
   };
   delete?: () => Promise<void> | void;
@@ -360,17 +368,20 @@ export interface MemoryQueryParams {
   readonly limit: number;
 }
 
+export type MemoryVisibility = "private" | "shared";
+export type MemoryDurability = "permanent" | "persistent" | "standard" | "ephemeral";
+
 export interface CreateMemoryInput {
   readonly content: string;
-  readonly visibility: "org" | "private";
-  readonly durability: "permanent" | "standard" | "ephemeral";
+  readonly visibility: MemoryVisibility;
+  readonly durability: MemoryDurability;
   readonly tags: readonly string[];
 }
 
 export interface UpdateMemoryInput {
   readonly content?: string;
-  readonly visibility?: "org" | "private";
-  readonly durability?: "permanent" | "standard" | "ephemeral";
+  readonly visibility?: MemoryVisibility;
+  readonly durability?: MemoryDurability;
   readonly tags?: readonly string[];
 }
 
@@ -488,10 +499,12 @@ export interface FlairGateway extends AuthLookupStore {
   promoteMemoryCandidate(
     caller: ConsolePrincipal,
     candidateId: string,
+    rationale?: string,
   ): Promise<MemoryCandidateDto | null>;
   rejectMemoryCandidate(
     caller: ConsolePrincipal,
     candidateId: string,
+    rationale?: string,
   ): Promise<MemoryCandidateDto | null>;
 
   listSoul(caller: ConsolePrincipal, agentId?: string): Promise<readonly SoulEntryDto[]>;

@@ -30,7 +30,7 @@ jobs:
       - run: bun run lint
 
   test:
-    name: Unit, Security & Harper Integration Tests
+    name: Test
     runs-on: ubuntu-latest
     needs: build
     steps:

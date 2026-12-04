@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { Flair, type FlairServer } from "@tpsdev-ai/flair";
 import type { ObservatoryConfig } from "../core/config.js";
 import { projectPresence, type RawPresenceRow } from "../core/presence.js";
 import { ConsoleActionError } from "../core/router.js";
@@ -39,7 +40,8 @@ import type {
 import {
   buildFlairAdminContext,
   buildFlairContextForPrincipal,
-  type HarperResourceClassLike,
+  type FlairCallContext,
+  internalContext,
   openCollectionResource,
 } from "./context.js";
 import {
@@ -61,61 +63,186 @@ import {
 
 type LooseRecord = Record<string, unknown>;
 
-export interface HarperTableLike {
-  get(id: string): Promise<LooseRecord | null | undefined> | LooseRecord | null | undefined;
-  put(record: LooseRecord): Promise<unknown> | unknown;
-  patch?(id: string, fields: LooseRecord): Promise<unknown> | unknown;
-  delete?(id: string): Promise<unknown> | unknown;
+export interface FlairSearchCondition {
+  readonly attribute?: string;
+  readonly comparator?: string;
+  readonly value?: unknown;
+  readonly search_attribute?: string;
+  readonly search_type?: string;
+  readonly search_value?: unknown;
+}
+
+export interface FlairSearchQuery {
+  readonly conditions?: readonly FlairSearchCondition[];
+  readonly operator?: "and" | "or";
+  readonly limit?: number;
+}
+
+export interface FlairResourceClassLike {
+  new (
+    target?: unknown,
+    context?: FlairCallContext,
+  ): {
+    get?(target?: unknown): Promise<unknown> | unknown;
+    search?(query?: unknown): Promise<unknown> | unknown;
+    post?(body?: unknown, context?: unknown): Promise<unknown> | unknown;
+    put?(body?: unknown, context?: unknown): Promise<unknown> | unknown;
+    patch?(body?: unknown, context?: unknown): Promise<unknown> | unknown;
+    delete?(target?: unknown, context?: unknown): Promise<unknown> | unknown;
+  };
+  get?(target?: unknown, context?: FlairCallContext): Promise<unknown> | unknown;
+  search?(query?: unknown, context?: FlairCallContext): Promise<unknown> | unknown;
+  post?(body?: unknown, context?: FlairCallContext): Promise<unknown> | unknown;
+  put?(record?: unknown, context?: FlairCallContext): Promise<unknown> | unknown;
+  patch?(id: string, changes: LooseRecord, context?: FlairCallContext): Promise<unknown> | unknown;
+  delete?(id: string, context?: FlairCallContext): Promise<unknown> | unknown;
+  getResource?(
+    target: unknown,
+    context: FlairCallContext,
+    options?: { readonly isCollection?: boolean; readonly method?: string },
+  ): Promise<Record<string, unknown>> | Record<string, unknown>;
+}
+
+/**
+ * SyncLog is the only Flair federation audit table without a registered Flair
+ * resource class in @tpsdev-ai/flair 0.63.1. Read-only access for admin ops only.
+ */
+export interface SyncLogReadOnlyTable {
   search(query?: unknown): AsyncIterable<LooseRecord> | Iterable<LooseRecord>;
 }
 
-export interface HarperFlairTables {
-  readonly Agent?: HarperTableLike;
-  readonly Credential?: HarperTableLike;
-  readonly Presence?: HarperTableLike;
-  readonly Memory?: HarperTableLike;
-  readonly MemoryCandidate?: HarperTableLike;
-  readonly Soul?: HarperTableLike;
-  readonly OrgSkillAssignment?: HarperTableLike;
-  readonly Relationship?: HarperTableLike;
-  readonly Message?: HarperTableLike;
-  readonly OrgEvent?: HarperTableLike;
-  readonly WorkspaceState?: HarperTableLike;
-  readonly Instance?: HarperTableLike;
-  readonly Peer?: HarperTableLike;
-  readonly SyncLog?: HarperTableLike;
-  readonly FederationRetry?: HarperTableLike;
-}
-
-export interface HarperResourcesMapLike {
-  get(name: string): HarperResourceClassLike | undefined;
-  has?(name: string): boolean;
-}
-
 export interface HarperFlairGatewayDeps {
-  readonly getTables: () => HarperFlairTables | undefined;
-  readonly getResources?: () => HarperResourcesMapLike | undefined;
+  readonly server: FlairServer;
   readonly config: ObservatoryConfig;
+  readonly getSyncLogTable?: () => SyncLogReadOnlyTable | undefined;
   readonly now?: () => number;
 }
 
-async function scanTable(
-  table: HarperTableLike | undefined,
-  maxRows = 2000,
-): Promise<LooseRecord[]> {
-  if (!table || typeof table.search !== "function") return [];
+interface UnwrappedFailure {
+  readonly __flairFailure: true;
+  readonly status: number;
+  readonly code: string;
+  readonly message: string;
+}
+
+function isUnwrappedFailure(v: unknown): v is UnwrappedFailure {
+  return Boolean(v && typeof v === "object" && (v as UnwrappedFailure).__flairFailure === true);
+}
+
+function isResponseLike(v: unknown): v is Response {
+  return Boolean(
+    v &&
+      typeof v === "object" &&
+      typeof (v as Response).json === "function" &&
+      "status" in (v as Response),
+  );
+}
+
+async function unwrapValue(raw: unknown): Promise<unknown> {
+  if (isResponseLike(raw)) {
+    const status = typeof raw.status === "number" ? raw.status : 500;
+    let body: LooseRecord | null = null;
+    try {
+      const parsed = await raw.json();
+      if (parsed && typeof parsed === "object") body = parsed as LooseRecord;
+    } catch {
+      body = null;
+    }
+    if (status >= 200 && status < 300) {
+      return body ?? {};
+    }
+    const errCode =
+      typeof body?.error === "string" && body.error.trim()
+        ? body.error.trim()
+        : `flair_http_${status}`;
+    const errMsg =
+      typeof body?.message === "string" && body.message.trim() ? body.message.trim() : errCode;
+    return {
+      __flairFailure: true,
+      status,
+      code: errCode,
+      message: errMsg,
+    } satisfies UnwrappedFailure;
+  }
+
+  if (
+    raw &&
+    typeof raw === "object" &&
+    !Array.isArray(raw) &&
+    "error" in raw &&
+    typeof (raw as LooseRecord).status === "number" &&
+    ((raw as LooseRecord).status as number) >= 400
+  ) {
+    const rec = raw as LooseRecord;
+    const status = rec.status as number;
+    const code = typeof rec.error === "string" ? rec.error : `flair_http_${status}`;
+    const message = typeof rec.message === "string" ? rec.message : code;
+    return {
+      __flairFailure: true,
+      status,
+      code,
+      message,
+    } satisfies UnwrappedFailure;
+  }
+
+  return raw;
+}
+
+async function runFlairCall<T = unknown>(fn: () => Promise<unknown> | unknown): Promise<T> {
+  try {
+    const raw = await fn();
+    const unwrapped = await unwrapValue(raw);
+    if (isUnwrappedFailure(unwrapped)) {
+      throw new ConsoleActionError(unwrapped.status, unwrapped.code, unwrapped.message);
+    }
+    return unwrapped as T;
+  } catch (err) {
+    if (err instanceof ConsoleActionError) throw err;
+    if (isResponseLike(err)) {
+      const unwrapped = await unwrapValue(err);
+      if (isUnwrappedFailure(unwrapped)) {
+        throw new ConsoleActionError(unwrapped.status, unwrapped.code, unwrapped.message);
+      }
+    }
+    if (err && typeof err === "object" && "statusCode" in err) {
+      const status = Number((err as { statusCode?: unknown }).statusCode);
+      if (Number.isFinite(status) && status >= 400 && status < 600) {
+        const message = err instanceof Error ? err.message : "Flair request refused";
+        const code =
+          typeof (err as { code?: unknown }).code === "string"
+            ? String((err as { code?: unknown }).code)
+            : `flair_http_${status}`;
+        throw new ConsoleActionError(status, code, message);
+      }
+    }
+    throw err;
+  }
+}
+
+async function collectRows(source: unknown, maxRows?: number): Promise<LooseRecord[]> {
+  if (!source) return [];
+  const unwrapped = await unwrapValue(source);
+  if (isUnwrappedFailure(unwrapped)) {
+    throw new ConsoleActionError(unwrapped.status, unwrapped.code, unwrapped.message);
+  }
+  if (Array.isArray(unwrapped)) {
+    const filtered = unwrapped.filter((r): r is LooseRecord => Boolean(r && typeof r === "object"));
+    return maxRows !== undefined ? filtered.slice(0, maxRows) : filtered;
+  }
   const rows: LooseRecord[] = [];
-  const iter = table.search();
-  if (Symbol.asyncIterator in Object(iter)) {
-    for await (const row of iter as AsyncIterable<LooseRecord>) {
-      if (row && typeof row === "object") rows.push(row);
-      if (rows.length >= maxRows) break;
+  if (unwrapped && typeof unwrapped === "object" && Symbol.asyncIterator in unwrapped) {
+    for await (const row of unwrapped as AsyncIterable<unknown>) {
+      if (row && typeof row === "object") rows.push(row as LooseRecord);
+      if (maxRows !== undefined && rows.length >= maxRows) break;
     }
-  } else if (Symbol.iterator in Object(iter)) {
-    for (const row of iter as Iterable<LooseRecord>) {
-      if (row && typeof row === "object") rows.push(row);
-      if (rows.length >= maxRows) break;
+    return rows;
+  }
+  if (unwrapped && typeof unwrapped === "object" && Symbol.iterator in unwrapped) {
+    for (const row of unwrapped as Iterable<unknown>) {
+      if (row && typeof row === "object") rows.push(row as LooseRecord);
+      if (maxRows !== undefined && rows.length >= maxRows) break;
     }
+    return rows;
   }
   return rows;
 }
@@ -124,107 +251,252 @@ function compareIsoDesc(a?: string, b?: string): number {
   return (b ?? "").localeCompare(a ?? "");
 }
 
-function canReadMemory(caller: ConsolePrincipal, row: LooseRecord): boolean {
-  if (caller.admin) return true;
-  const vis = typeof row.visibility === "string" ? row.visibility : "org";
-  if (vis === "private") {
-    return row.agentId === caller.id;
+function lookupResourceClass(
+  server: FlairServer,
+  name: string,
+): FlairResourceClassLike | undefined {
+  const entry = server.resources?.get?.(name) ?? server.resources?.getMatch?.(name);
+  if (!entry) return undefined;
+  if (typeof entry === "function") return entry as unknown as FlairResourceClassLike;
+  if (typeof entry === "object" && "Resource" in entry && entry.Resource) {
+    return entry.Resource as FlairResourceClassLike;
   }
-  return true;
-}
-
-function canMutateOwned(caller: ConsolePrincipal, ownerId: unknown): boolean {
-  if (caller.admin) return true;
-  return typeof ownerId === "string" && ownerId === caller.id;
-}
-
-function requireTable(
-  tables: HarperFlairTables | undefined,
-  name: keyof HarperFlairTables,
-): HarperTableLike {
-  const table = tables?.[name];
-  if (!table) {
-    throw new ConsoleActionError(
-      503,
-      "flair_table_unavailable",
-      `Flair table "${name}" is not available`,
-    );
-  }
-  return table;
+  return undefined;
 }
 
 /**
- * Co-hosted Harper Flair gateway.
+ * Co-hosted Harper Flair gateway backed directly by `@tpsdev-ai/flair`.
  *
- * Security design:
- *  - Every operation accepts the verified ConsolePrincipal and explicitly enforces
- *    ownership, visibility, and admin boundaries before reading or writing.
- *  - Uses Flair's in-process SemanticSearch / Memory / OrgEvent resources when
- *    registered on `server.resources` (via runtime-guarded FlairCallContext),
- *    preserving Flair's embeddings, originator stamps, and validation.
+ * Security & integration invariants:
+ *  - Every read and write is routed through Flair's own resources (via `new Flair(server)`
+ *    and `@tpsdev-ai/flair`'s `agentContext` / `adminContext` / `collectionResource`) as
+ *    the verified caller.
+ *  - Zero raw `databases.flair.*.put()` or `delete()` calls.
+ *  - Zero `super_user` context fabrication.
+ *  - Uses indexed lookups (`idpSubject`, `principalId`, `agentId`, `authorId`) instead of
+ *    2,000-row table scans.
  *  - All outputs pass through allowlist DTO projectors so hashes/tokens/keys never leak.
  */
 export class HarperFlairGateway implements FlairGateway {
   readonly #deps: HarperFlairGatewayDeps;
+  readonly #flair: Flair;
 
   constructor(deps: HarperFlairGatewayDeps) {
     this.#deps = deps;
-  }
-
-  #tables(): HarperFlairTables | undefined {
-    return this.#deps.getTables();
-  }
-
-  #resources(): HarperResourcesMapLike | undefined {
-    return this.#deps.getResources?.();
+    this.#flair = new Flair(deps.server);
   }
 
   #now(): number {
     return (this.#deps.now ?? Date.now)();
   }
 
+  #getResource(name: string): FlairResourceClassLike | undefined {
+    return lookupResourceClass(this.#deps.server, name);
+  }
+
+  #requireResource(name: string): FlairResourceClassLike {
+    const Cls = this.#getResource(name);
+    if (!Cls) {
+      throw new ConsoleActionError(
+        503,
+        "flair_resource_unavailable",
+        `Flair resource "${name}" is not loaded in this Harper instance`,
+      );
+    }
+    return Cls;
+  }
+
+  async #resourceGet(name: string, id: string, ctx: FlairCallContext): Promise<LooseRecord | null> {
+    const Cls = this.#requireResource(name);
+    try {
+      const raw =
+        typeof Cls.get === "function"
+          ? await Cls.get(id, ctx)
+          : await new Cls(undefined, ctx).get?.(id);
+      const unwrapped = await unwrapValue(raw);
+      if (isUnwrappedFailure(unwrapped)) {
+        if (unwrapped.status === 404) return null;
+        throw new ConsoleActionError(unwrapped.status, unwrapped.code, unwrapped.message);
+      }
+      if (!unwrapped || typeof unwrapped !== "object" || Array.isArray(unwrapped)) {
+        return null;
+      }
+      return unwrapped as LooseRecord;
+    } catch (err) {
+      if (err instanceof ConsoleActionError) throw err;
+      if (isResponseLike(err)) {
+        const unwrapped = await unwrapValue(err);
+        if (isUnwrappedFailure(unwrapped)) {
+          if (unwrapped.status === 404) return null;
+          throw new ConsoleActionError(unwrapped.status, unwrapped.code, unwrapped.message);
+        }
+      }
+      throw err;
+    }
+  }
+
+  async #resourceSearch(
+    name: string,
+    ctx: FlairCallContext,
+    query?: FlairSearchQuery,
+    maxRows?: number,
+  ): Promise<LooseRecord[]> {
+    const Cls = this.#getResource(name);
+    if (!Cls) return [];
+    const source = await runFlairCall(() => {
+      if (typeof Cls.search === "function") {
+        return query ? Cls.search(query, ctx) : Cls.search(undefined, ctx);
+      }
+      const inst = new Cls(undefined, ctx);
+      if (typeof inst.search === "function") {
+        return query ? inst.search(query) : inst.search();
+      }
+      return [];
+    });
+    return collectRows(source, maxRows);
+  }
+
+  async #resourceCreate(
+    name: string,
+    ctx: FlairCallContext,
+    body: LooseRecord,
+  ): Promise<LooseRecord> {
+    const Cls = this.#requireResource(name);
+    const result = await runFlairCall<unknown>(async () => {
+      if (typeof Cls.getResource === "function") {
+        const handle = await openCollectionResource<{
+          post?: (b: LooseRecord, c?: unknown) => Promise<unknown> | unknown;
+        }>(Cls, ctx);
+        if (handle && typeof handle.post === "function") {
+          return handle.post(body, ctx);
+        }
+      }
+      const inst = new Cls(undefined, ctx);
+      if (typeof inst.post === "function") {
+        return inst.post(body, ctx);
+      }
+      throw new ConsoleActionError(
+        503,
+        "flair_resource_unavailable",
+        `Flair resource "${name}" does not expose post()`,
+      );
+    });
+    return result && typeof result === "object" && !Array.isArray(result)
+      ? (result as LooseRecord)
+      : {};
+  }
+
+  async #resourcePostAction(
+    name: string,
+    ctx: FlairCallContext,
+    body: LooseRecord,
+  ): Promise<LooseRecord> {
+    const Cls = this.#requireResource(name);
+    const result = await runFlairCall<unknown>(() => {
+      const inst = new Cls(undefined, ctx);
+      if (typeof inst.post !== "function") {
+        throw new ConsoleActionError(
+          503,
+          "flair_resource_unavailable",
+          `Flair action resource "${name}" does not expose post()`,
+        );
+      }
+      return inst.post(body, ctx);
+    });
+    return result && typeof result === "object" && !Array.isArray(result)
+      ? (result as LooseRecord)
+      : {};
+  }
+
+  async #resourcePatch(
+    name: string,
+    id: string,
+    changes: LooseRecord,
+    ctx: FlairCallContext,
+  ): Promise<unknown> {
+    const Cls = this.#requireResource(name);
+    return runFlairCall(() => {
+      if (typeof Cls.patch === "function") {
+        return Cls.patch(id, changes, ctx);
+      }
+      throw new ConsoleActionError(
+        503,
+        "flair_resource_unavailable",
+        `Flair resource "${name}" does not expose patch()`,
+      );
+    });
+  }
+
+  async #resourceDelete(name: string, id: string, ctx: FlairCallContext): Promise<unknown> {
+    const Cls = this.#requireResource(name);
+    return runFlairCall(() => {
+      if (typeof Cls.delete === "function") {
+        return Cls.delete(id, ctx);
+      }
+      throw new ConsoleActionError(
+        503,
+        "flair_resource_unavailable",
+        `Flair resource "${name}" does not expose delete()`,
+      );
+    });
+  }
+
+  // ─── Pre-auth identity resolution (indexed lookup; never 2,000-row scan) ──
+
   async findIdpCredentials(
     provider: string,
     subject: string,
   ): Promise<readonly RawCredentialRecord[]> {
-    const table = requireTable(this.#tables(), "Credential");
-    const rows = await scanTable(table);
-    const lowerProvider = provider.toLowerCase();
+    const normalizedProvider = provider.trim().toLowerCase();
+    const normalizedSubject = subject.trim();
+    if (!normalizedProvider || !normalizedSubject) return [];
+
+    // Indexed lookup on `idpSubject` + `kind` via Flair's Credential resource.
+    this.#requireResource("Credential");
+    const rows = await this.#resourceSearch("Credential", internalContext(), {
+      operator: "and",
+      conditions: [
+        { attribute: "idpSubject", comparator: "equals", value: normalizedSubject },
+        { attribute: "kind", comparator: "equals", value: "idp" },
+      ],
+    });
+
     return rows.filter((row) => {
       if (row.kind !== "idp") return false;
-      if (String(row.idpSubject ?? "").trim() !== subject) return false;
+      if (String(row.idpSubject ?? "").trim() !== normalizedSubject) return false;
       const rowProv = String(row.idpProvider ?? "")
         .trim()
         .toLowerCase();
-      return !rowProv || !lowerProvider || rowProv === lowerProvider;
+      return rowProv.length > 0 && rowProv === normalizedProvider;
     }) as readonly RawCredentialRecord[];
   }
 
   async getAgent(agentId: string): Promise<RawAgentRecord | null> {
-    const table = requireTable(this.#tables(), "Agent");
-    const row = await table.get(agentId);
-    if (!row || typeof row !== "object") return null;
-    return row as RawAgentRecord;
+    const row = await this.#resourceGet("Agent", agentId, internalContext());
+    return row ? (row as RawAgentRecord) : null;
   }
 
+  // ─── Capabilities ─────────────────────────────────────────────────────────
+
   async probeCapabilities(): Promise<CapabilitiesDto["flair"]> {
-    const tables = this.#tables();
-    const resources = this.#resources();
-    const hasAgent = Boolean(tables?.Agent);
+    const hasAgent = Boolean(this.#getResource("Agent"));
     return {
       available: hasAgent,
-      semanticSearch: Boolean(resources?.get("SemanticSearch") || tables?.Memory),
-      relayMessaging: Boolean(tables?.Message),
+      semanticSearch: Boolean(this.#getResource("SemanticSearch")),
+      relayMessaging: Boolean(this.#getResource("Message")),
       browserSigningSupported: false, // Phase 2: browser WebCrypto Ed25519 signing seam
-      federation: Boolean(tables?.Peer || tables?.SyncLog),
-      memoryCandidates: Boolean(tables?.MemoryCandidate),
-      workspaces: Boolean(tables?.WorkspaceState),
-      skills: Boolean(tables?.OrgSkillAssignment),
+      federation: Boolean(this.#getResource("Peer") || this.#getResource("Instance")),
+      memoryCandidates: Boolean(this.#getResource("MemoryCandidate")),
+      workspaces: Boolean(this.#getResource("WorkspaceState")),
+      skills: Boolean(this.#getResource("OrgSkillAssignment")),
     };
   }
 
-  async listAgents(_caller: ConsolePrincipal): Promise<readonly AgentDto[]> {
-    const rows = await scanTable(this.#tables()?.Agent);
+  // ─── Agents / Principals ──────────────────────────────────────────────────
+
+  async listAgents(caller: ConsolePrincipal): Promise<readonly AgentDto[]> {
+    const ctx = buildFlairContextForPrincipal(caller);
+    const rows = await this.#resourceSearch("Agent", ctx);
     return rows
       .map(projectAgent)
       .filter((a): a is AgentDto => a !== null)
@@ -232,27 +504,31 @@ export class HarperFlairGateway implements FlairGateway {
   }
 
   async getAgentDetail(caller: ConsolePrincipal, agentId: string) {
-    const tables = this.#tables();
-    const rawAgent = await tables?.Agent?.get(agentId);
+    const ctx = buildFlairContextForPrincipal(caller);
+    const rawAgent = await this.#resourceGet("Agent", agentId, ctx);
     if (!rawAgent) return null;
     const baseAgent = projectAgent(rawAgent);
     if (!baseAgent) return null;
 
-    const [rawPresence, credRows, relRows, eventRows, wsRows] = await Promise.all([
-      Promise.resolve(tables?.Presence?.get(agentId)).catch(() => null),
-      caller.admin || caller.id === agentId
-        ? scanTable(tables?.Credential)
-        : Promise.resolve<LooseRecord[]>([]),
-      scanTable(tables?.Relationship),
-      scanTable(tables?.OrgEvent),
-      scanTable(tables?.WorkspaceState),
+    // Every sub-query executes through Flair's own resources as the caller so
+    // Flair enforces owner-only scoping on Credential, Relationship, and WorkspaceState.
+    const [presenceList, credRows, relRows, eventRows, wsRows] = await Promise.all([
+      this.listPresence(caller).catch(() => [] as readonly PresenceDto[]),
+      this.#resourceSearch("Credential", ctx, {
+        conditions: [{ attribute: "principalId", comparator: "equals", value: agentId }],
+      }).catch(() => [] as LooseRecord[]),
+      this.#resourceSearch("Relationship", ctx, {
+        conditions: [{ attribute: "agentId", comparator: "equals", value: agentId }],
+      }).catch(() => [] as LooseRecord[]),
+      this.#resourceSearch("OrgEvent", ctx, {
+        conditions: [{ attribute: "authorId", comparator: "equals", value: agentId }],
+      }).catch(() => [] as LooseRecord[]),
+      this.#resourceSearch("WorkspaceState", ctx, {
+        conditions: [{ attribute: "agentId", comparator: "equals", value: agentId }],
+      }).catch(() => [] as LooseRecord[]),
     ]);
 
-    const presence =
-      rawPresence && typeof rawPresence === "object"
-        ? (projectPresence(rawPresence as RawPresenceRow, this.#now(), this.#deps.config) ??
-          undefined)
-        : undefined;
+    const presence = presenceList.find((p) => p.agentId === agentId);
 
     const credentials = credRows
       .filter((c) => c.principalId === agentId)
@@ -260,10 +536,9 @@ export class HarperFlairGateway implements FlairGateway {
       .filter((c): c is CredentialDto => c !== null);
 
     const relationships = relRows
+      .filter((r) => caller.admin || r.agentId === caller.id)
       .map(projectRelationship)
-      .filter(
-        (r): r is RelationshipDto => r !== null && (r.fromId === agentId || r.toId === agentId),
-      );
+      .filter((r): r is RelationshipDto => r !== null);
 
     const recentEvents = eventRows
       .filter((e) => e.authorId === agentId)
@@ -273,7 +548,7 @@ export class HarperFlairGateway implements FlairGateway {
       .slice(0, 20);
 
     const workspaces = wsRows
-      .filter((w) => w.agentId === agentId)
+      .filter((w) => w.agentId === agentId && (caller.admin || w.agentId === caller.id))
       .map(projectWorkspaceState)
       .filter((w): w is WorkspaceStateDto => w !== null)
       .sort((a, b) => compareIsoDesc(a.timestamp ?? a.createdAt, b.timestamp ?? b.createdAt))
@@ -290,8 +565,7 @@ export class HarperFlairGateway implements FlairGateway {
 
   async createAgent(caller: ConsolePrincipal, input: CreateAgentInput): Promise<AgentDto> {
     const ctx = buildFlairAdminContext(caller);
-    const table = requireTable(this.#tables(), "Agent");
-    const existing = await table.get(input.id);
+    const existing = await this.#resourceGet("Agent", input.id, ctx);
     if (existing) {
       throw new ConsoleActionError(
         409,
@@ -307,24 +581,21 @@ export class HarperFlairGateway implements FlairGateway {
       displayName: input.displayName ?? input.name,
       kind: input.kind,
       type: input.kind,
-      role: input.role,
+      // Align with Flair's reconcileAdminFields: admin role is authoritative.
+      role: input.admin ? "admin" : input.role,
       status: "active",
       admin: input.admin,
-      runtime: input.runtime,
+      runtime: input.runtime ?? "headless",
       publicKey: input.publicKey || "pending",
       createdAt: nowIso,
       updatedAt: nowIso,
     };
 
-    const agentRes = openCollectionResource(this.#resources()?.get("Agent"), ctx);
-    if (agentRes && typeof agentRes.post === "function") {
-      await (agentRes.post as (b: LooseRecord, c: unknown) => Promise<unknown>)(record, ctx);
-    } else {
-      await table.put(record);
-    }
+    await this.#resourceCreate("Agent", ctx, record);
 
-    const saved = (await table.get(input.id)) ?? record;
-    const projected = projectAgent(saved);
+    // Strictly read back persisted row; never fall back to local record on missing row.
+    const saved = await this.#resourceGet("Agent", input.id, ctx);
+    const projected = saved ? projectAgent(saved) : null;
     if (!projected) {
       throw new ConsoleActionError(500, "agent_create_failed", "Failed to read created principal");
     }
@@ -336,34 +607,68 @@ export class HarperFlairGateway implements FlairGateway {
     agentId: string,
     status: PrincipalStatus,
   ): Promise<AgentDto | null> {
-    buildFlairAdminContext(caller);
-    const table = requireTable(this.#tables(), "Agent");
-    const existing = await table.get(agentId);
+    const ctx = buildFlairAdminContext(caller);
+    const existing = await this.#resourceGet("Agent", agentId, ctx);
     if (!existing) return null;
-    const updated: LooseRecord = {
-      ...existing,
-      status,
-      updatedAt: new Date(this.#now()).toISOString(),
-    };
-    await table.put(updated);
-    return projectAgent(updated);
+    await this.#resourcePatch(
+      "Agent",
+      agentId,
+      {
+        status,
+        updatedAt: new Date(this.#now()).toISOString(),
+      },
+      ctx,
+    );
+    const saved = await this.#resourceGet("Agent", agentId, ctx);
+    return saved ? projectAgent(saved) : null;
   }
 
-  async listPresence(_caller: ConsolePrincipal): Promise<readonly PresenceDto[]> {
-    const rows = await scanTable(this.#tables()?.Presence);
+  // ─── Presence ─────────────────────────────────────────────────────────────
+
+  async listPresence(caller: ConsolePrincipal): Promise<readonly PresenceDto[]> {
+    const ctx = buildFlairContextForPrincipal(caller);
+    const Cls = this.#getResource("Presence");
+    if (!Cls) return [];
+
+    // Flair's Presence resource exposes roster rows via search() or get().
+    let rows: LooseRecord[] = [];
+    if (typeof Cls.search === "function") {
+      rows = await this.#resourceSearch("Presence", ctx);
+    } else {
+      const raw = await runFlairCall(() => new Cls(undefined, ctx).get?.());
+      rows = await collectRows(raw);
+    }
+
     const nowMs = this.#now();
     return rows
-      .map((row) => projectPresence(row as RawPresenceRow, nowMs, this.#deps.config))
+      .map((row) => {
+        const normalized: RawPresenceRow = {
+          ...(row as RawPresenceRow),
+          agentId:
+            typeof row.agentId === "string"
+              ? row.agentId
+              : typeof row.id === "string"
+                ? row.id
+                : undefined,
+        };
+        return projectPresence(normalized, nowMs, this.#deps.config);
+      })
       .filter((p): p is PresenceDto => p !== null)
       .sort((a, b) => a.agentId.localeCompare(b.agentId));
   }
+
+  // ─── Credentials ──────────────────────────────────────────────────────────
 
   async listCredentials(
     caller: ConsolePrincipal,
     principalId?: string,
   ): Promise<readonly CredentialDto[]> {
+    const ctx = buildFlairContextForPrincipal(caller);
     const effectiveOwner = caller.admin ? principalId : caller.id;
-    const rows = await scanTable(this.#tables()?.Credential);
+    const query: FlairSearchQuery | undefined = effectiveOwner
+      ? { conditions: [{ attribute: "principalId", comparator: "equals", value: effectiveOwner }] }
+      : undefined;
+    const rows = await this.#resourceSearch("Credential", ctx, query);
     return rows
       .filter((row) => !effectiveOwner || row.principalId === effectiveOwner)
       .map(projectCredential)
@@ -372,9 +677,8 @@ export class HarperFlairGateway implements FlairGateway {
   }
 
   async linkIdpCredential(caller: ConsolePrincipal, input: LinkIdpInput): Promise<CredentialDto> {
-    buildFlairAdminContext(caller);
-    const agentTable = requireTable(this.#tables(), "Agent");
-    const target = await agentTable.get(input.principalId);
+    const ctx = buildFlairAdminContext(caller);
+    const target = await this.#resourceGet("Agent", input.principalId, ctx);
     if (!target) {
       throw new ConsoleActionError(
         404,
@@ -383,25 +687,60 @@ export class HarperFlairGateway implements FlairGateway {
       );
     }
 
-    const credTable = requireTable(this.#tables(), "Credential");
+    const normalizedProvider = input.idpProvider.trim().toLowerCase();
+    const normalizedSubject = input.idpSubject.trim();
+
+    // Refuse creating a conflicting active mapping for the same (idpProvider, idpSubject)
+    // pointing to a different principal (CodeRabbit auth.ts:113).
+    const existingMappings = await this.#resourceSearch("Credential", ctx, {
+      operator: "and",
+      conditions: [
+        { attribute: "idpSubject", comparator: "equals", value: normalizedSubject },
+        { attribute: "kind", comparator: "equals", value: "idp" },
+      ],
+    });
+    const conflicting = existingMappings.find((c) => {
+      const prov = String(c.idpProvider ?? "")
+        .trim()
+        .toLowerCase();
+      return (
+        c.status === "active" &&
+        prov === normalizedProvider &&
+        String(c.principalId ?? "").trim() !== input.principalId
+      );
+    });
+    if (conflicting) {
+      throw new ConsoleActionError(
+        409,
+        "conflicting_idp_mapping",
+        `Identity "${normalizedProvider}:${normalizedSubject}" is already actively mapped to another principal`,
+      );
+    }
+
     const nowIso = new Date(this.#now()).toISOString();
-    const id = `cred_idp_${input.idpProvider}_${randomBytes(6).toString("hex")}`;
+    const id = `cred_idp_${normalizedProvider}_${randomBytes(6).toString("hex")}`;
     const record: LooseRecord = {
       id,
       principalId: input.principalId,
       kind: "idp",
-      label: input.label ?? `${input.idpProvider}:${input.idpSubject}`,
+      label: input.label ?? `${normalizedProvider}:${normalizedSubject}`,
       status: "active",
-      idpProvider: input.idpProvider,
-      idpSubject: input.idpSubject,
+      idpProvider: normalizedProvider,
+      idpSubject: normalizedSubject,
       idpEmail: input.idpEmail,
       createdAt: nowIso,
       updatedAt: nowIso,
     };
-    await credTable.put(record);
-    const projected = projectCredential(record);
+
+    await this.#resourceCreate("Credential", ctx, record);
+    const saved = await this.#resourceGet("Credential", id, ctx);
+    const projected = saved ? projectCredential(saved) : null;
     if (!projected) {
-      throw new ConsoleActionError(500, "credential_create_failed", "Failed to project credential");
+      throw new ConsoleActionError(
+        500,
+        "credential_create_failed",
+        "Failed to read created credential",
+      );
     }
     return projected;
   }
@@ -411,64 +750,76 @@ export class HarperFlairGateway implements FlairGateway {
     credentialId: string,
     input: UpdateCredentialInput,
   ): Promise<CredentialDto | null> {
-    const table = requireTable(this.#tables(), "Credential");
-    const existing = await table.get(credentialId);
+    const ctx = buildFlairContextForPrincipal(caller);
+    const existing = await this.#resourceGet("Credential", credentialId, ctx);
     if (!existing) return null;
-    if (!canMutateOwned(caller, existing.principalId)) {
-      throw new ConsoleActionError(
-        403,
-        "forbidden",
-        "Cannot modify another principal's credential",
-      );
-    }
-    if (input.status === "active" && !caller.admin) {
-      throw new ConsoleActionError(
-        403,
-        "admin_required",
-        "Only administrators can reactivate credentials",
-      );
-    }
-    const updated: LooseRecord = {
-      ...existing,
-      ...(input.label !== undefined ? { label: input.label } : {}),
-      ...(input.status !== undefined ? { status: input.status } : {}),
+
+    // Atomic partial patch via Flair's Credential.patch(): sends ONLY the requested
+    // fields so a label-only update cannot clobber a concurrent revocation, and Flair
+    // runs owner + idp_mapping_admin_only + stored_row_changed conflict checks.
+    const changes: LooseRecord = {
       updatedAt: new Date(this.#now()).toISOString(),
     };
-    await table.put(updated);
-    return projectCredential(updated);
+    if (input.label !== undefined) changes.label = input.label;
+    if (input.status !== undefined) changes.status = input.status;
+
+    await this.#resourcePatch("Credential", credentialId, changes, ctx);
+    const saved = await this.#resourceGet("Credential", credentialId, ctx);
+    return saved ? projectCredential(saved) : null;
   }
 
   async deleteCredential(caller: ConsolePrincipal, credentialId: string): Promise<boolean> {
-    const table = requireTable(this.#tables(), "Credential");
-    const existing = await table.get(credentialId);
+    const ctx = buildFlairContextForPrincipal(caller);
+    const existing = await this.#resourceGet("Credential", credentialId, ctx);
     if (!existing) return false;
-    if (!canMutateOwned(caller, existing.principalId)) {
-      throw new ConsoleActionError(
-        403,
-        "forbidden",
-        "Cannot delete another principal's credential",
-      );
-    }
-    if (typeof table.delete === "function") {
-      await table.delete(credentialId);
-    } else {
-      await table.put({
-        ...existing,
-        status: "revoked",
-        updatedAt: new Date(this.#now()).toISOString(),
-      });
-    }
+    await this.#resourceDelete("Credential", credentialId, ctx);
     return true;
   }
+
+  // ─── Memories & Semantic Recall (via @tpsdev-ai/flair facade + resources) ─
 
   async listMemories(
     caller: ConsolePrincipal,
     params: MemoryQueryParams,
   ): Promise<readonly MemoryDto[]> {
-    const rows = await scanTable(this.#tables()?.Memory);
+    let rows: LooseRecord[];
+    if (!caller.admin) {
+      // Non-admin callers read through Flair's official `flair.as(caller.id).memory.search`.
+      const handle = this.#flair.as(caller.id);
+      rows = (await runFlairCall(() =>
+        handle.memory.search({
+          ...(params.visibility ? { visibility: params.visibility } : {}),
+          ...(params.durability ? { durability: params.durability } : {}),
+          ...(params.tag ? { tags: [params.tag] } : {}),
+        }),
+      )) as LooseRecord[];
+    } else {
+      const ctx = buildFlairAdminContext(caller);
+      const conditions: FlairSearchCondition[] = [];
+      if (params.agentId) {
+        conditions.push({ attribute: "agentId", comparator: "equals", value: params.agentId });
+      }
+      if (params.visibility) {
+        conditions.push({
+          attribute: "visibility",
+          comparator: "equals",
+          value: params.visibility,
+        });
+      }
+      if (params.durability) {
+        conditions.push({
+          attribute: "durability",
+          comparator: "equals",
+          value: params.durability,
+        });
+      }
+      const query: FlairSearchQuery | undefined =
+        conditions.length > 0 ? { operator: "and", conditions } : undefined;
+      rows = await this.#resourceSearch("Memory", ctx, query);
+    }
+
     const qLower = params.q?.toLowerCase();
     return rows
-      .filter((row) => canReadMemory(caller, row))
       .map(projectMemory)
       .filter((m): m is MemoryDto => m !== null)
       .filter((m) => {
@@ -491,103 +842,79 @@ export class HarperFlairGateway implements FlairGateway {
     caller: ConsolePrincipal,
     input: RecallInput,
   ): Promise<readonly MemoryDto[]> {
-    const ctx = buildFlairContextForPrincipal(caller);
-    const searchRes = openCollectionResource(this.#resources()?.get("SemanticSearch"), ctx);
-    if (searchRes && typeof searchRes.post === "function") {
-      try {
-        const raw = await (searchRes.post as (b: LooseRecord, c: unknown) => Promise<unknown>)(
-          {
-            agentId: caller.id,
-            q: input.query,
-            limit: input.limit,
-            ...(input.tag ? { tag: input.tag } : {}),
-          },
-          ctx,
-        );
-        const list = Array.isArray(raw)
-          ? raw
-          : raw && typeof raw === "object" && Array.isArray((raw as LooseRecord).results)
-            ? ((raw as LooseRecord).results as unknown[])
-            : [];
-        if (list.length > 0) {
-          return list
-            .filter((item): item is LooseRecord => Boolean(item && typeof item === "object"))
-            .filter((item) => canReadMemory(caller, item))
-            .map(projectMemory)
-            .filter((m): m is MemoryDto => m !== null)
-            .slice(0, input.limit);
-        }
-      } catch {
-        // Fall back cleanly to scoped lexical scoring when embeddings backend is unavailable.
-      }
+    let rawHits: unknown;
+    if (!caller.admin) {
+      // Official `@tpsdev-ai/flair` in-process recall API.
+      const handle = this.#flair.as(caller.id);
+      rawHits = await runFlairCall(() =>
+        handle.recall(input.query, {
+          limit: input.limit,
+          ...(input.tag ? { tag: input.tag } : {}),
+        }),
+      );
+    } else {
+      const ctx = buildFlairAdminContext(caller);
+      const res = await this.#resourcePostAction("SemanticSearch", ctx, {
+        q: input.query,
+        limit: input.limit,
+        ...(input.tag ? { tag: input.tag } : {}),
+      });
+      rawHits = Array.isArray(res) ? res : res.results;
     }
 
-    const terms = input.query
-      .toLowerCase()
-      .split(/\s+/)
-      .filter((t) => t.length >= 2);
-    const all = await this.listMemories(caller, {
-      tag: input.tag,
-      includeArchived: false,
-      limit: 500,
-    });
-    const scored = all
-      .map((mem) => {
-        const hay = `${mem.content} ${mem.tags.join(" ")}`.toLowerCase();
-        if (terms.length === 0) return { mem, score: 0 };
-        let hits = 0;
-        for (const term of terms) {
-          if (hay.includes(term)) hits++;
-        }
-        const score = hits / terms.length;
-        return { mem, score };
-      })
-      .filter((x) => x.score > 0)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, input.limit)
-      .map((x) => ({ ...x.mem, score: Number(x.score.toFixed(3)) }));
-
-    return scored;
+    const list = Array.isArray(rawHits) ? rawHits : [];
+    return list
+      .filter((item): item is LooseRecord => Boolean(item && typeof item === "object"))
+      .map(projectMemory)
+      .filter((m): m is MemoryDto => m !== null)
+      .slice(0, input.limit);
   }
 
   async createMemory(caller: ConsolePrincipal, input: CreateMemoryInput): Promise<MemoryDto> {
-    const ctx = buildFlairContextForPrincipal(caller);
-    const table = requireTable(this.#tables(), "Memory");
     const id = `mem_${randomUUID()}`;
-    const nowIso = new Date(this.#now()).toISOString();
-    const record: LooseRecord = {
-      id,
-      agentId: caller.id, // Always stamped from verified caller — never client-supplied.
-      content: input.content,
-      visibility: input.visibility,
-      durability: input.durability,
-      tags: [...input.tags],
-      archived: false,
-      provenance: {
-        claimed: {
-          client: "tps-observatory",
-        },
-      },
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-
-    const memRes = openCollectionResource(this.#resources()?.get("Memory"), ctx);
-    if (memRes && typeof memRes.post === "function") {
-      const result = await (memRes.post as (b: LooseRecord, c: unknown) => Promise<unknown>)(
-        record,
-        ctx,
+    let created: unknown;
+    if (!caller.admin) {
+      // Official `@tpsdev-ai/flair` in-process memory write API (runs redaction,
+      // content safety, visibility/durability validation, embedding, provenance).
+      const handle = this.#flair.as(caller.id);
+      created = await runFlairCall(() =>
+        handle.memory.write(input.content, {
+          id,
+          visibility: input.visibility,
+          durability: input.durability,
+          tags: [...input.tags],
+        }),
       );
-      if (result && typeof result === "object") {
-        const proj = projectMemory(result as LooseRecord);
-        if (proj) return proj;
-      }
     } else {
-      await table.put(record);
+      const ctx = buildFlairAdminContext(caller);
+      created = await this.#resourceCreate("Memory", ctx, {
+        id,
+        agentId: caller.id,
+        content: input.content,
+        visibility: input.visibility,
+        durability: input.durability,
+        tags: [...input.tags],
+      });
     }
 
-    const saved = (await table.get(id)) ?? record;
-    const projected = projectMemory(saved);
+    if (created && typeof created === "object" && !Array.isArray(created)) {
+      const direct = projectMemory(created as LooseRecord);
+      if (direct) return direct;
+    }
+
+    const createdId =
+      created &&
+      typeof created === "object" &&
+      typeof (created as LooseRecord).id === "string" &&
+      (created as LooseRecord).id
+        ? String((created as LooseRecord).id)
+        : id;
+    const saved = await this.#resourceGet(
+      "Memory",
+      createdId,
+      buildFlairContextForPrincipal(caller),
+    );
+    const projected = saved ? projectMemory(saved) : null;
     if (!projected) {
       throw new ConsoleActionError(500, "memory_create_failed", "Failed to read created memory");
     }
@@ -599,44 +926,43 @@ export class HarperFlairGateway implements FlairGateway {
     memoryId: string,
     input: UpdateMemoryInput,
   ): Promise<MemoryDto | null> {
-    const table = requireTable(this.#tables(), "Memory");
-    const existing = await table.get(memoryId);
+    const ctx = buildFlairContextForPrincipal(caller);
+    const existing = await this.#resourceGet("Memory", memoryId, ctx);
     if (!existing) return null;
-    if (!canMutateOwned(caller, existing.agentId)) {
-      throw new ConsoleActionError(403, "forbidden", "Cannot modify another principal's memory");
-    }
-    const updated: LooseRecord = {
-      ...existing,
-      ...(input.content !== undefined ? { content: input.content } : {}),
-      ...(input.visibility !== undefined ? { visibility: input.visibility } : {}),
-      ...(input.durability !== undefined ? { durability: input.durability } : {}),
-      ...(input.tags !== undefined ? { tags: [...input.tags] } : {}),
-      updatedAt: new Date(this.#now()).toISOString(),
-    };
-    await table.put(updated);
-    return projectMemory(updated);
+
+    const changes: LooseRecord = {};
+    if (input.content !== undefined) changes.content = input.content;
+    if (input.visibility !== undefined) changes.visibility = input.visibility;
+    if (input.durability !== undefined) changes.durability = input.durability;
+    if (input.tags !== undefined) changes.tags = [...input.tags];
+
+    await this.#resourcePatch("Memory", memoryId, changes, ctx);
+    const saved = await this.#resourceGet("Memory", memoryId, ctx);
+    return saved ? projectMemory(saved) : null;
   }
 
   async archiveMemory(caller: ConsolePrincipal, memoryId: string): Promise<MemoryDto | null> {
-    const table = requireTable(this.#tables(), "Memory");
-    const existing = await table.get(memoryId);
-    if (!existing) return null;
-    if (!canMutateOwned(caller, existing.agentId)) {
-      throw new ConsoleActionError(403, "forbidden", "Cannot archive another principal's memory");
+    const ctx = buildFlairContextForPrincipal(caller);
+    try {
+      await this.#resourcePostAction("MemoryArchive", ctx, {
+        id: memoryId,
+        action: "basement",
+      });
+    } catch (err) {
+      if (err instanceof ConsoleActionError && err.status === 404) {
+        return null;
+      }
+      throw err;
     }
-    const updated: LooseRecord = {
-      ...existing,
-      archived: true,
-      status: "archived",
-      updatedAt: new Date(this.#now()).toISOString(),
-    };
-    await table.put(updated);
-    return projectMemory(updated);
+    const saved = await this.#resourceGet("Memory", memoryId, ctx);
+    return saved ? projectMemory(saved) : null;
   }
 
+  // ─── Memory Candidates (Flair MemoryCandidate + PromoteMemoryCandidate) ───
+
   async listMemoryCandidates(caller: ConsolePrincipal): Promise<readonly MemoryCandidateDto[]> {
-    buildFlairAdminContext(caller);
-    const rows = await scanTable(this.#tables()?.MemoryCandidate);
+    const ctx = buildFlairAdminContext(caller);
+    const rows = await this.#resourceSearch("MemoryCandidate", ctx);
     return rows
       .map(projectMemoryCandidate)
       .filter((c): c is MemoryCandidateDto => c !== null)
@@ -646,52 +972,68 @@ export class HarperFlairGateway implements FlairGateway {
   async promoteMemoryCandidate(
     caller: ConsolePrincipal,
     candidateId: string,
+    rationale?: string,
   ): Promise<MemoryCandidateDto | null> {
-    buildFlairAdminContext(caller);
-    const candTable = requireTable(this.#tables(), "MemoryCandidate");
-    const existing = await candTable.get(candidateId);
-    if (!existing) return null;
+    const ctx = buildFlairAdminContext(caller);
+    const effectiveRationale =
+      rationale && rationale.trim().length > 0
+        ? rationale.trim()
+        : "Approved via TPS Observatory console";
 
-    const nowIso = new Date(this.#now()).toISOString();
-    const memTable = this.#tables()?.Memory;
-    if (memTable && typeof existing.content === "string" && typeof existing.agentId === "string") {
-      await memTable.put({
-        id: `mem_${randomUUID()}`,
-        agentId: existing.agentId,
-        content: existing.content,
-        visibility: "org",
-        durability: typeof existing.durability === "string" ? existing.durability : "standard",
-        tags: Array.isArray(existing.tags) ? existing.tags : [],
-        archived: false,
-        createdAt: nowIso,
-        updatedAt: nowIso,
+    try {
+      await this.#resourcePostAction("PromoteMemoryCandidate", ctx, {
+        candidateId,
+        rationale: effectiveRationale,
+        reviewerId: caller.id,
       });
+    } catch (err) {
+      if (err instanceof ConsoleActionError && err.status === 404) {
+        return null;
+      }
+      throw err;
     }
 
-    const updated: LooseRecord = { ...existing, status: "promoted", updatedAt: nowIso };
-    await candTable.put(updated);
-    return projectMemoryCandidate(updated);
+    const saved = await this.#resourceGet("MemoryCandidate", candidateId, ctx);
+    return saved ? projectMemoryCandidate(saved) : null;
   }
 
   async rejectMemoryCandidate(
     caller: ConsolePrincipal,
     candidateId: string,
+    rationale?: string,
   ): Promise<MemoryCandidateDto | null> {
-    buildFlairAdminContext(caller);
-    const candTable = requireTable(this.#tables(), "MemoryCandidate");
-    const existing = await candTable.get(candidateId);
+    const ctx = buildFlairAdminContext(caller);
+    const existing = await this.#resourceGet("MemoryCandidate", candidateId, ctx);
     if (!existing) return null;
-    const updated: LooseRecord = {
-      ...existing,
-      status: "rejected",
-      updatedAt: new Date(this.#now()).toISOString(),
-    };
-    await candTable.put(updated);
-    return projectMemoryCandidate(updated);
+    if (existing.status !== "pending") {
+      throw new ConsoleActionError(409, "candidate_not_pending", "Candidate is not pending");
+    }
+    await this.#resourcePatch(
+      "MemoryCandidate",
+      candidateId,
+      {
+        status: "rejected",
+        reviewerId: caller.id,
+        reviewRationale:
+          rationale && rationale.trim().length > 0
+            ? rationale.trim()
+            : "Rejected via TPS Observatory console",
+        decidedAt: new Date(this.#now()).toISOString(),
+      },
+      ctx,
+    );
+    const saved = await this.#resourceGet("MemoryCandidate", candidateId, ctx);
+    return saved ? projectMemoryCandidate(saved) : null;
   }
 
-  async listSoul(_caller: ConsolePrincipal, agentId?: string): Promise<readonly SoulEntryDto[]> {
-    const rows = await scanTable(this.#tables()?.Soul);
+  // ─── Soul & Skills ────────────────────────────────────────────────────────
+
+  async listSoul(caller: ConsolePrincipal, agentId?: string): Promise<readonly SoulEntryDto[]> {
+    const ctx = buildFlairContextForPrincipal(caller);
+    const query: FlairSearchQuery | undefined = agentId
+      ? { conditions: [{ attribute: "agentId", comparator: "equals", value: agentId }] }
+      : undefined;
+    const rows = await this.#resourceSearch("Soul", ctx, query);
     return rows
       .map(projectSoulEntry)
       .filter((s): s is SoulEntryDto => s !== null)
@@ -705,48 +1047,53 @@ export class HarperFlairGateway implements FlairGateway {
     key: string,
     value: string,
   ): Promise<SoulEntryDto> {
-    if (targetAgentId !== caller.id && !caller.admin) {
-      throw new ConsoleActionError(403, "forbidden", "Cannot modify another principal's soul");
-    }
-    const table = requireTable(this.#tables(), "Soul");
+    // Routed strictly through Flair's Soul resource as the caller so Flair's
+    // soul-write-policy, learned-content backstop, and InstructionVersion apply.
+    const ctx = buildFlairContextForPrincipal(caller);
     const id = `${targetAgentId}:${key}`;
-    const existing = await table.get(id);
-    const nowIso = new Date(this.#now()).toISOString();
-    const record: LooseRecord = {
-      ...(existing ?? {}),
-      id,
-      agentId: targetAgentId,
-      key,
-      value,
-      createdAt: (existing?.createdAt as string | undefined) ?? nowIso,
-      updatedAt: nowIso,
-    };
-    await table.put(record);
-    const projected = projectSoulEntry(record);
+    const existing = await this.#resourceGet("Soul", id, ctx);
+    if (existing) {
+      await this.#resourcePatch("Soul", id, { value }, ctx);
+    } else {
+      await this.#resourceCreate("Soul", ctx, {
+        id,
+        agentId: targetAgentId,
+        key,
+        value,
+      });
+    }
+    const saved = await this.#resourceGet("Soul", id, ctx);
+    const projected = saved ? projectSoulEntry(saved) : null;
     if (!projected) {
-      throw new ConsoleActionError(500, "soul_write_failed", "Failed to save soul entry");
+      throw new ConsoleActionError(500, "soul_write_failed", "Failed to read saved soul entry");
     }
     return projected;
   }
 
   async listSkills(
-    _caller: ConsolePrincipal,
+    caller: ConsolePrincipal,
     agentId?: string,
   ): Promise<readonly SkillAssignmentDto[]> {
-    const rows = await scanTable(this.#tables()?.OrgSkillAssignment);
+    const ctx = buildFlairContextForPrincipal(caller);
+    const rows = await this.#resourceSearch("OrgSkillAssignment", ctx);
     return rows
       .map(projectSkillAssignment)
       .filter((s): s is SkillAssignmentDto => s !== null)
       .filter((s) => !agentId || s.agentId === agentId || s.agentId === "*");
   }
 
+  // ─── Relay Mail (Flair Message + MessageAck) ──────────────────────────────
+
   async listMessages(
     caller: ConsolePrincipal,
     params: MessageQueryParams,
   ): Promise<readonly MessageDto[]> {
-    const rows = await scanTable(this.#tables()?.Message);
+    const ctx = buildFlairContextForPrincipal(caller);
+    const query: FlairSearchQuery | undefined = params.threadId
+      ? { conditions: [{ attribute: "threadId", comparator: "equals", value: params.threadId }] }
+      : undefined;
+    const rows = await this.#resourceSearch("Message", ctx, query);
     return rows
-      .filter((row) => caller.admin || row.from === caller.id || row.to === caller.id)
       .map(projectMessage)
       .filter((m): m is MessageDto => m !== null)
       .filter((m) => {
@@ -761,47 +1108,39 @@ export class HarperFlairGateway implements FlairGateway {
   }
 
   async ackMessage(caller: ConsolePrincipal, messageId: string): Promise<MessageDto | null> {
-    const table = requireTable(this.#tables(), "Message");
-    const existing = await table.get(messageId);
-    if (!existing) return null;
-
-    // Only the addressed recipient (or an admin) can ack a message.
-    if (existing.to !== caller.id && !caller.admin) {
-      throw new ConsoleActionError(
-        403,
-        "forbidden",
-        "Only the recipient principal may acknowledge this message",
-      );
+    const ctx = buildFlairContextForPrincipal(caller);
+    try {
+      await this.#resourcePostAction("MessageAck", ctx, { id: messageId });
+    } catch (err) {
+      if (err instanceof ConsoleActionError && err.status === 404) {
+        return null;
+      }
+      throw err;
     }
-
-    // Consumed is absorbing per Flair Relay §12 P0-3.
-    if (existing.state === "consumed") {
-      return projectMessage(existing);
-    }
-    if (existing.state === "failed") {
-      throw new ConsoleActionError(
-        409,
-        "message_dead_letter",
-        "Cannot acknowledge a dead-lettered (failed) message",
-      );
-    }
-
-    const nowIso = new Date(this.#now()).toISOString();
-    const updated: LooseRecord = {
-      ...existing,
-      state: "consumed",
-      consumedAt: nowIso,
-      deliveredAt: (existing.deliveredAt as string | undefined) ?? nowIso,
-    };
-    await table.put(updated);
-    return projectMessage(updated);
+    const saved = await this.#resourceGet("Message", messageId, ctx);
+    return saved ? projectMessage(saved) : null;
   }
 
+  // ─── OrgEvents & Workspaces ───────────────────────────────────────────────
+
   async listEvents(
-    _caller: ConsolePrincipal,
+    caller: ConsolePrincipal,
     params: EventQueryParams,
   ): Promise<readonly OrgEventDto[]> {
-    const rows = await scanTable(this.#tables()?.OrgEvent);
+    const ctx = buildFlairContextForPrincipal(caller);
+    const conditions: FlairSearchCondition[] = [];
+    if (params.kind) {
+      conditions.push({ attribute: "kind", comparator: "equals", value: params.kind });
+    }
+    if (params.authorId) {
+      conditions.push({ attribute: "authorId", comparator: "equals", value: params.authorId });
+    }
+    if (params.scope) {
+      conditions.push({ attribute: "scope", comparator: "equals", value: params.scope });
+    }
+    const query: FlairSearchQuery | undefined =
+      conditions.length > 0 ? { operator: "and", conditions } : undefined;
+    const rows = await this.#resourceSearch("OrgEvent", ctx, query);
     return rows
       .map(projectOrgEvent)
       .filter((e): e is OrgEventDto => e !== null)
@@ -818,31 +1157,25 @@ export class HarperFlairGateway implements FlairGateway {
 
   async createEvent(caller: ConsolePrincipal, input: CreateEventInput): Promise<OrgEventDto> {
     const ctx = buildFlairContextForPrincipal(caller);
-    const table = requireTable(this.#tables(), "OrgEvent");
     const id = `evt_${randomUUID()}`;
-    const nowIso = new Date(this.#now()).toISOString();
     const record: LooseRecord = {
       id,
-      authorId: caller.id, // Stamped from verified caller.
+      authorId: caller.id,
       kind: input.kind,
       summary: input.summary,
-      detail: input.detail,
-      scope: input.scope,
-      refId: input.refId,
-      targetIds: input.targetIds ? [...input.targetIds] : [],
-      entities: input.entities ? [...input.entities] : [],
-      createdAt: nowIso,
+      ...(input.detail ? { detail: input.detail } : {}),
+      ...(input.scope ? { scope: input.scope } : {}),
+      ...(input.refId ? { refId: input.refId } : {}),
+      ...(input.targetIds?.length ? { targetIds: [...input.targetIds] } : {}),
+      ...(input.entities?.length ? { entities: [...input.entities] } : {}),
     };
 
-    const eventRes = openCollectionResource(this.#resources()?.get("OrgEvent"), ctx);
-    if (eventRes && typeof eventRes.post === "function") {
-      await (eventRes.post as (b: LooseRecord, c: unknown) => Promise<unknown>)(record, ctx);
-    } else {
-      await table.put(record);
-    }
+    const created = await this.#resourceCreate("OrgEvent", ctx, record);
+    const direct = projectOrgEvent(created);
+    if (direct) return direct;
 
-    const saved = (await table.get(id)) ?? record;
-    const projected = projectOrgEvent(saved);
+    const saved = await this.#resourceGet("OrgEvent", id, ctx);
+    const projected = saved ? projectOrgEvent(saved) : null;
     if (!projected) {
       throw new ConsoleActionError(500, "event_create_failed", "Failed to read created event");
     }
@@ -850,10 +1183,22 @@ export class HarperFlairGateway implements FlairGateway {
   }
 
   async listWorkspaces(
-    _caller: ConsolePrincipal,
+    caller: ConsolePrincipal,
     params: WorkspaceQueryParams,
   ): Promise<readonly WorkspaceStateDto[]> {
-    const rows = await scanTable(this.#tables()?.WorkspaceState);
+    // Routed through Flair's WorkspaceState resource as the caller: Flair enforces
+    // owner-only reads for non-admin callers and unfiltered reads for admins.
+    const ctx = buildFlairContextForPrincipal(caller);
+    const conditions: FlairSearchCondition[] = [];
+    if (params.agentId) {
+      conditions.push({ attribute: "agentId", comparator: "equals", value: params.agentId });
+    }
+    if (params.phase) {
+      conditions.push({ attribute: "phase", comparator: "equals", value: params.phase });
+    }
+    const query: FlairSearchQuery | undefined =
+      conditions.length > 0 ? { operator: "and", conditions } : undefined;
+    const rows = await this.#resourceSearch("WorkspaceState", ctx, query);
     return rows
       .map(projectWorkspaceState)
       .filter((w): w is WorkspaceStateDto => w !== null)
@@ -866,14 +1211,16 @@ export class HarperFlairGateway implements FlairGateway {
       .slice(0, params.limit);
   }
 
+  // ─── Federation & Instance Ops (Admin only) ───────────────────────────────
+
   async getFederationOverview(caller: ConsolePrincipal) {
-    buildFlairAdminContext(caller);
-    const tables = this.#tables();
+    const ctx = buildFlairAdminContext(caller);
+    const syncTable = this.#deps.getSyncLogTable?.();
     const [instRows, peerRows, logRows, retryRows] = await Promise.all([
-      scanTable(tables?.Instance, 10),
-      scanTable(tables?.Peer, 200),
-      scanTable(tables?.SyncLog, 200),
-      scanTable(tables?.FederationRetry, 200),
+      this.#resourceSearch("Instance", ctx, undefined, 10),
+      this.#resourceSearch("Peer", ctx, undefined, 200),
+      syncTable ? collectRows(syncTable.search(), 200) : Promise.resolve<LooseRecord[]>([]),
+      this.#resourceSearch("FederationRetry", ctx, undefined, 200),
     ]);
 
     const instance: InstanceDto | null = instRows[0] ? projectInstance(instRows[0]) : null;
@@ -897,15 +1244,14 @@ export class HarperFlairGateway implements FlairGateway {
   }
 
   async getInstanceOverview(caller: ConsolePrincipal) {
-    buildFlairAdminContext(caller);
-    const tables = this.#tables();
+    const ctx = buildFlairAdminContext(caller);
     const [instRows, agentRows, memRows, msgRows, evtRows, peerRows] = await Promise.all([
-      scanTable(tables?.Instance, 10),
-      scanTable(tables?.Agent),
-      scanTable(tables?.Memory),
-      scanTable(tables?.Message),
-      scanTable(tables?.OrgEvent),
-      scanTable(tables?.Peer),
+      this.#resourceSearch("Instance", ctx, undefined, 10),
+      this.#resourceSearch("Agent", ctx),
+      this.#resourceSearch("Memory", ctx),
+      this.#resourceSearch("Message", ctx),
+      this.#resourceSearch("OrgEvent", ctx),
+      this.#resourceSearch("Peer", ctx),
     ]);
 
     const agents = agentRows.map(projectAgent).filter((a): a is AgentDto => a !== null);

@@ -32,10 +32,10 @@ export function MemorySoulView() {
   // Create memory state
   const [showWrite, setShowWrite] = useState(false);
   const [memContent, setMemContent] = useState("");
-  const [memVisibility, setMemVisibility] = useState<"org" | "private">("org");
-  const [memDurability, setMemDurability] = useState<"standard" | "permanent" | "ephemeral">(
-    "standard",
-  );
+  const [memVisibility, setMemVisibility] = useState<"shared" | "private">("shared");
+  const [memDurability, setMemDurability] = useState<
+    "standard" | "persistent" | "permanent" | "ephemeral"
+  >("standard");
   const [memTags, setMemTags] = useState("");
 
   // Edit memory state
@@ -268,10 +268,12 @@ export function MemorySoulView() {
                       class="select"
                       value={memVisibility}
                       onChange={(e) =>
-                        setMemVisibility((e.target as HTMLSelectElement).value as "org" | "private")
+                        setMemVisibility(
+                          (e.target as HTMLSelectElement).value as "shared" | "private",
+                        )
                       }
                     >
-                      <option value="org">Org (shared)</option>
+                      <option value="shared">Shared (org-readable)</option>
                       <option value="private">Private (owner only)</option>
                     </select>
                   </div>
@@ -281,18 +283,20 @@ export function MemorySoulView() {
                       id="new-mem-dur"
                       class="select"
                       value={memDurability}
-                      onChange={(e) =>
-                        setMemDurability(
-                          (e.target as HTMLSelectElement).value as
-                            | "standard"
-                            | "permanent"
-                            | "ephemeral",
-                        )
-                      }
+                      onChange={(e) => {
+                        const next = (e.target as HTMLSelectElement).value as
+                          | "standard"
+                          | "persistent"
+                          | "permanent"
+                          | "ephemeral";
+                        setMemDurability(next);
+                        if (next === "ephemeral") setMemVisibility("private");
+                      }}
                     >
                       <option value="standard">Standard</option>
+                      <option value="persistent">Persistent</option>
                       <option value="permanent">Permanent</option>
-                      <option value="ephemeral">Ephemeral</option>
+                      <option value="ephemeral">Ephemeral (private only)</option>
                     </select>
                   </div>
                   <div class="field">

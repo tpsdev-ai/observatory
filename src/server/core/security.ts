@@ -2,6 +2,8 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import type { HttpRequestLike, HttpResponseLike } from "./types.js";
 
 export const CSRF_HEADER_NAME = "x-tps-csrf";
+export const DEV_TOKEN_HEADER_NAME = "x-tps-dev-token";
+export const DEV_TOKEN_COOKIE_NAME = "tps_obs_dev_token";
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export const STRICT_CSP = [
@@ -67,6 +69,23 @@ export function getHeader(
   return undefined;
 }
 
+function getCookie(
+  headers: Readonly<Record<string, string | string[] | undefined>>,
+  name: string,
+): string | undefined {
+  const raw = getHeader(headers, "cookie");
+  if (!raw) return undefined;
+  for (const part of raw.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    const key = part.slice(0, eq).trim();
+    if (key === name) {
+      return part.slice(eq + 1).trim();
+    }
+  }
+  return undefined;
+}
+
 /**
  * Strict loopback check for OBSERVATORY_DEV_LOCAL_PRINCIPAL.
  * Refuses if:
@@ -92,6 +111,19 @@ export function isLoopbackRequest(req: HttpRequestLike): boolean {
   const host = (getHeader(req.headers, "host") ?? "").trim().toLowerCase();
   if (!host) return false;
   return /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/.test(host);
+}
+
+/**
+ * Verify the per-boot token required for loopback local-dev auth.
+ * Accepts X-TPS-Dev-Token header or tps_obs_dev_token cookie, compared in constant time.
+ */
+export function verifyDevLocalToken(req: HttpRequestLike, expectedToken: string | null): boolean {
+  if (!expectedToken || expectedToken.length < 24) return false;
+  const presented =
+    getHeader(req.headers, DEV_TOKEN_HEADER_NAME)?.trim() ||
+    getCookie(req.headers, DEV_TOKEN_COOKIE_NAME);
+  if (!presented) return false;
+  return safeEqualStrings(presented, expectedToken);
 }
 
 /**

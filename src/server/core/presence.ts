@@ -131,6 +131,8 @@ export function summarizeSectors(
       stale++;
     } else if (p.status === "offline") {
       offline++;
+    } else if (p.status === "idle") {
+      idle++;
     } else if (p.activity === "coding") {
       coding++;
     } else if (p.activity === "reviewing") {

@@ -2,6 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  isFlairAdmin,
+  isPrincipalDeactivated,
+  selectActiveIdpMapping,
+} from "../../src/server/core/auth.js";
 import { createApiRouter } from "../../src/server/core/router.js";
 import { mintCsrfToken } from "../../src/server/core/security.js";
 import type { HttpResponseLike } from "../../src/server/core/types.js";
@@ -12,7 +17,15 @@ import {
   openCollectionResource,
 } from "../../src/server/flair/context.js";
 import { createStaticAssetServer } from "../../src/server/static/assets.js";
-import { createTestFlairHarness, makeOAuthReq } from "../helpers/mock-flair.js";
+import {
+  bootConsole,
+  candidatesSig,
+  federationSig,
+  memoriesSig,
+  refreshTabData,
+  resetPrincipalScopedState,
+} from "../../src/ui/state/store.js";
+import { createTestFlairHarness, makeOAuthReq, TEST_UID } from "../helpers/mock-flair.js";
 
 function mustResponse(res: HttpResponseLike | null): HttpResponseLike {
   if (!res) throw new Error("Expected non-null HTTP response");
@@ -57,27 +70,174 @@ describe("Adversarial Security Suite — Auth & Fail-Closed Boundaries", () => {
     expect(postRes?.status).toBe(401);
   });
 
-  test("unmapped OAuth subject, revoked IdP credential, and deactivated principal all fail closed with 403", async () => {
+  test("unmapped OAuth subject, revoked IdP credential, deactivated, and suspended principals all fail closed with 403", async () => {
     const harness = createTestFlairHarness();
     const route = createApiRouter({ config: harness.config, flair: harness.gateway });
 
     const unmapped = await route(
-      makeOAuthReq("GET", "/obs/api/overview", { oauthUser: { username: "stranger" } }),
+      makeOAuthReq("GET", "/obs/api/overview", {
+        oauthUser: { providerUserId: "gh_uid_stranger", username: "stranger" },
+      }),
     );
     expect(unmapped?.status).toBe(403);
     expect(bodyText(unmapped)).toContain("unmapped_identity");
 
     const revoked = await route(
-      makeOAuthReq("GET", "/obs/api/overview", { oauthUser: { username: "revoked-gh" } }),
+      makeOAuthReq("GET", "/obs/api/overview", {
+        oauthUser: { providerUserId: TEST_UID.revoked },
+      }),
     );
     expect(revoked?.status).toBe(403);
     expect(bodyText(revoked)).toContain("credential_inactive");
 
     const deactivated = await route(
-      makeOAuthReq("GET", "/obs/api/overview", { oauthUser: { username: "ghost-gh" } }),
+      makeOAuthReq("GET", "/obs/api/overview", {
+        oauthUser: { providerUserId: TEST_UID.ghost },
+      }),
     );
     expect(deactivated?.status).toBe(403);
     expect(bodyText(deactivated)).toContain("principal_deactivated");
+
+    const suspended = await route(
+      makeOAuthReq("GET", "/obs/api/overview", {
+        oauthUser: { providerUserId: TEST_UID.suspended },
+      }),
+    );
+    expect(suspended?.status).toBe(403);
+    expect(bodyText(suspended)).toContain("principal_deactivated");
+
+    // Exact Flair deactivation predicate: only undefined and "active" are active
+    expect(isPrincipalDeactivated({ id: "a", status: "active" })).toBe(false);
+    expect(isPrincipalDeactivated({ id: "a", status: undefined })).toBe(false);
+    expect(isPrincipalDeactivated({ id: "a", status: "suspended" })).toBe(true);
+    expect(isPrincipalDeactivated({ id: "a", status: "deactivated" })).toBe(true);
+    expect(isPrincipalDeactivated({ id: "a", status: "" })).toBe(true);
+    expect(isPrincipalDeactivated({ id: "a", status: null as unknown as string })).toBe(true);
+  });
+
+  test("Flair admin predicate rejects legacy admin:true without role:'admin' and honors FLAIR_ADMIN_AGENTS", async () => {
+    const harness = createTestFlairHarness();
+    const route = createApiRouter({ config: harness.config, flair: harness.gateway });
+
+    // Unit predicate checks
+    expect(
+      isFlairAdmin("legacy-founder", { id: "legacy-founder", role: "founder", admin: true }, ""),
+    ).toBe(false);
+    expect(isFlairAdmin("nathan", { id: "nathan", role: "admin", admin: false }, "")).toBe(true);
+    expect(
+      isFlairAdmin("alice", { id: "alice", role: "engineer", admin: false }, "alice,ops"),
+    ).toBe(true);
+
+    // End-to-end: legacy-founder has { role: "founder", admin: true } -> MUST NOT get admin routes
+    const sessRes = mustResponse(
+      await route(
+        makeOAuthReq("GET", "/obs/api/auth/session", {
+          oauthUser: { providerUserId: TEST_UID.legacyFounder },
+        }),
+      ),
+    );
+    expect(sessRes.status).toBe(200);
+    expect(bodyText(sessRes)).toContain('"admin":false');
+
+    const opsRes = await route(
+      makeOAuthReq("GET", "/obs/api/ops/federation", {
+        oauthUser: { providerUserId: TEST_UID.legacyFounder },
+      }),
+    );
+    expect(opsRes?.status).toBe(403);
+  });
+
+  test("OAuth identity requires stable providerUserId, trusted authTrust, exact non-blank idpProvider, and unambiguous active mapping", async () => {
+    const harness = createTestFlairHarness();
+    const route = createApiRouter({ config: harness.config, flair: harness.gateway });
+
+    // 1. Mutable username only (no providerUserId) -> 403 missing_stable_subject
+    const mutableOnly = await route(
+      makeOAuthReq("GET", "/obs/api/overview", {
+        oauthUser: { username: "heskew", login: "heskew", email: "nathan@tps.dev" },
+      }),
+    );
+    expect(mutableOnly?.status).toBe(403);
+    expect(bodyText(mutableOnly)).toContain("missing_stable_subject");
+
+    // 2. Untrusted OAuth session provenance -> 403
+    const untrusted = await route(
+      makeOAuthReq("GET", "/obs/api/overview", {
+        oauthUser: { providerUserId: TEST_UID.nathan },
+        authTrust: "untrusted",
+      }),
+    );
+    expect(untrusted?.status).toBe(403);
+    expect(bodyText(untrusted)).toContain("missing_stable_subject");
+
+    // 3. Blank or missing idpProvider on a Credential row MUST NEVER match
+    expect(
+      selectActiveIdpMapping(
+        [
+          {
+            id: "cred_blank_prov",
+            principalId: "nathan",
+            kind: "idp",
+            status: "active",
+            idpProvider: "",
+            idpSubject: "sub_123",
+          },
+          {
+            id: "cred_missing_prov",
+            principalId: "nathan",
+            kind: "idp",
+            status: "active",
+            idpSubject: "sub_123",
+          },
+        ],
+        "github",
+        "sub_123",
+      ),
+    ).toEqual({ kind: "none" });
+
+    // 4. Ambiguous active IdP mappings across two distinct principals -> 403 ambiguous_identity_mapping
+    await harness.tables.Credential.put({
+      id: "cred_dup_1",
+      principalId: "alice",
+      kind: "idp",
+      status: "active",
+      idpProvider: "github",
+      idpSubject: "gh_uid_ambiguous",
+      createdAt: "2026-12-01T00:00:00.000Z",
+    });
+    await harness.tables.Credential.put({
+      id: "cred_dup_2",
+      principalId: "flint",
+      kind: "idp",
+      status: "active",
+      idpProvider: "github",
+      idpSubject: "gh_uid_ambiguous",
+      createdAt: "2026-12-01T00:00:01.000Z",
+    });
+
+    const ambigRes = await route(
+      makeOAuthReq("GET", "/obs/api/overview", {
+        oauthUser: { providerUserId: "gh_uid_ambiguous" },
+      }),
+    );
+    expect(ambigRes?.status).toBe(403);
+    expect(bodyText(ambigRes)).toContain("ambiguous_identity_mapping");
+
+    // 5. Admin linking an already-actively-mapped (provider, subject) to a different principal -> 409 conflict
+    const nathanCsrf = mintCsrfToken(harness.config.csrfSecret, `sess_${TEST_UID.nathan}`);
+    const conflictLink = await route(
+      makeOAuthReq("POST", "/obs/api/credentials/idp", {
+        oauthUser: { providerUserId: TEST_UID.nathan },
+        csrfToken: nathanCsrf,
+        body: {
+          principalId: "flint",
+          idpProvider: "github",
+          idpSubject: TEST_UID.alice,
+        },
+      }),
+    );
+    expect(conflictLink?.status).toBe(409);
+    expect(bodyText(conflictLink)).toContain("conflicting_idp_mapping");
   });
 
   test("deactivating a principal immediately revokes access on an existing OAuth session", async () => {
@@ -85,16 +245,19 @@ describe("Adversarial Security Suite — Auth & Fail-Closed Boundaries", () => {
     const route = createApiRouter({ config: harness.config, flair: harness.gateway });
 
     const okBefore = await route(
-      makeOAuthReq("GET", "/obs/api/overview", { oauthUser: { username: "alice-gh" } }),
+      makeOAuthReq("GET", "/obs/api/overview", {
+        oauthUser: { providerUserId: TEST_UID.alice },
+      }),
     );
     expect(okBefore?.status).toBe(200);
 
-    // Flip alice to deactivated in backing table
     const aliceRow = await harness.tables.Agent.get("alice");
     await harness.tables.Agent.put({ ...aliceRow, status: "deactivated" });
 
     const refusedAfter = await route(
-      makeOAuthReq("GET", "/obs/api/overview", { oauthUser: { username: "alice-gh" } }),
+      makeOAuthReq("GET", "/obs/api/overview", {
+        oauthUser: { providerUserId: TEST_UID.alice },
+      }),
     );
     expect(refusedAfter?.status).toBe(403);
     expect(bodyText(refusedAfter)).toContain("principal_deactivated");
@@ -106,77 +269,165 @@ describe("Adversarial Security Suite — Auth & Fail-Closed Boundaries", () => {
 
     harness.tables.Credential.failReads = true;
     const credFail = await route(
-      makeOAuthReq("GET", "/obs/api/overview", { oauthUser: { username: "heskew" } }),
+      makeOAuthReq("GET", "/obs/api/overview", { oauthUser: { providerUserId: TEST_UID.nathan } }),
     );
     expect(credFail?.status).toBe(503);
     const sessFail = await route(
-      makeOAuthReq("GET", "/obs/api/auth/session", { oauthUser: { username: "heskew" } }),
+      makeOAuthReq("GET", "/obs/api/auth/session", {
+        oauthUser: { providerUserId: TEST_UID.nathan },
+      }),
     );
     expect(sessFail?.status).toBe(503);
     harness.tables.Credential.failReads = false;
 
     harness.tables.Agent.failReads = true;
     const agentFail = await route(
-      makeOAuthReq("GET", "/obs/api/overview", { oauthUser: { username: "heskew" } }),
+      makeOAuthReq("GET", "/obs/api/overview", { oauthUser: { providerUserId: TEST_UID.nathan } }),
     );
     expect(agentFail?.status).toBe(503);
   });
 
-  test("OBSERVATORY_DEV_LOCAL_PRINCIPAL is strictly loopback-only and refuses proxied or non-localhost requests", async () => {
-    const harness = createTestFlairHarness({ OBSERVATORY_DEV_LOCAL_PRINCIPAL: "nathan" });
+  test("OBSERVATORY_DEV_LOCAL_PRINCIPAL requires loopback listener, per-boot dev token, direct loopback socket, and NEVER admits admin principals", async () => {
+    const DEV_TOKEN = "dev-boot-token-at-least-24-chars-abcdef";
+
+    // A. Non-loopback listener (HTTP_HOST=0.0.0.0) -> refused even with token + 127.0.0.1
+    const nonLoopbackHarness = createTestFlairHarness(
+      {
+        OBSERVATORY_DEV_LOCAL_PRINCIPAL: "alice",
+        OBSERVATORY_DEV_LOCAL_TOKEN: DEV_TOKEN,
+        HTTP_HOST: "0.0.0.0",
+      },
+      { loopbackListenerOnly: false },
+    );
+    const nonLoopbackRoute = createApiRouter({
+      config: nonLoopbackHarness.config,
+      flair: nonLoopbackHarness.gateway,
+    });
+    expect(
+      (
+        await nonLoopbackRoute(
+          makeOAuthReq("GET", "/obs/api/overview", {
+            remoteAddress: "127.0.0.1",
+            host: "localhost:9926",
+            devToken: DEV_TOKEN,
+          }),
+        )
+      )?.status,
+    ).toBe(401);
+
+    // B. Admin principal via dev-loopback -> refused with 403 dev_admin_forbidden
+    const adminDevHarness = createTestFlairHarness(
+      {
+        OBSERVATORY_DEV_LOCAL_PRINCIPAL: "nathan",
+        OBSERVATORY_DEV_LOCAL_TOKEN: DEV_TOKEN,
+      },
+      { loopbackListenerOnly: true },
+    );
+    const adminDevRoute = createApiRouter({
+      config: adminDevHarness.config,
+      flair: adminDevHarness.gateway,
+    });
+    const adminRefused = await adminDevRoute(
+      makeOAuthReq("GET", "/obs/api/overview", {
+        remoteAddress: "127.0.0.1",
+        host: "localhost:9926",
+        devToken: DEV_TOKEN,
+      }),
+    );
+    expect(adminRefused?.status).toBe(403);
+    expect(bodyText(adminRefused)).toContain("dev_admin_forbidden");
+
+    // C. Non-admin principal on loopback-only listener
+    const harness = createTestFlairHarness(
+      {
+        OBSERVATORY_DEV_LOCAL_PRINCIPAL: "alice",
+        OBSERVATORY_DEV_LOCAL_TOKEN: DEV_TOKEN,
+      },
+      { loopbackListenerOnly: true },
+    );
     const route = createApiRouter({ config: harness.config, flair: harness.gateway });
 
-    // Non-loopback IP -> refused 401
+    // Missing dev token -> 401
+    expect(
+      (
+        await route(
+          makeOAuthReq("GET", "/obs/api/overview", {
+            remoteAddress: "127.0.0.1",
+            host: "localhost:9926",
+          }),
+        )
+      )?.status,
+    ).toBe(401);
+
+    // Wrong dev token -> 401
+    expect(
+      (
+        await route(
+          makeOAuthReq("GET", "/obs/api/overview", {
+            remoteAddress: "127.0.0.1",
+            host: "localhost:9926",
+            devToken: "wrong-token-value-at-least-24-chars",
+          }),
+        )
+      )?.status,
+    ).toBe(401);
+
+    // Non-loopback IP -> 401
     expect(
       (
         await route(
           makeOAuthReq("GET", "/obs/api/overview", {
             remoteAddress: "203.0.113.55",
             host: "localhost:9926",
+            devToken: DEV_TOKEN,
           }),
         )
       )?.status,
     ).toBe(401);
 
-    // Loopback IP but X-Forwarded-For present (reverse proxy) -> refused 401
+    // X-Forwarded-For present -> 401
     expect(
       (
         await route(
           makeOAuthReq("GET", "/obs/api/overview", {
             remoteAddress: "127.0.0.1",
             host: "localhost:9926",
+            devToken: DEV_TOKEN,
             headers: { "x-forwarded-for": "198.51.100.2" },
           }),
         )
       )?.status,
     ).toBe(401);
 
-    // Loopback IP but non-localhost Host header -> refused 401
+    // Non-localhost Host -> 401
     expect(
       (
         await route(
           makeOAuthReq("GET", "/obs/api/overview", {
             remoteAddress: "127.0.0.1",
             host: "tps.dtrt.harperfabric.com",
+            devToken: DEV_TOKEN,
           }),
         )
       )?.status,
     ).toBe(401);
 
-    // Direct 127.0.0.1 + localhost Host + zero forwarding headers -> admitted
+    // Direct 127.0.0.1 + localhost + valid header token -> 200
     const localOk = await route(
       makeOAuthReq("GET", "/obs/api/overview", {
         remoteAddress: "127.0.0.1",
         host: "localhost:9926",
+        devToken: DEV_TOKEN,
       }),
     );
     expect(localOk?.status).toBe(200);
 
-    // IPv6 ::1 also admitted
+    // IPv6 ::1 + cookie token -> 200
     const localV6 = await route(
       makeOAuthReq("GET", "/obs/api/overview", {
         remoteAddress: "::1",
         host: "[::1]:9926",
+        headers: { cookie: `tps_obs_dev_token=${DEV_TOKEN}` },
       }),
     );
     expect(localV6?.status).toBe(200);
@@ -184,14 +435,14 @@ describe("Adversarial Security Suite — Auth & Fail-Closed Boundaries", () => {
 });
 
 describe("Adversarial Security Suite — Privilege Separation & Cross-Principal Isolation", () => {
-  test("non-admin principal is denied every admin route and cannot access another principal's private data", async () => {
+  test("non-admin principal is denied admin routes and cannot read another principal's private memories, workspaces, relationships, credentials, or messages", async () => {
     const harness = createTestFlairHarness();
     const route = createApiRouter({ config: harness.config, flair: harness.gateway });
-    const aliceCsrf = mintCsrfToken(harness.config.csrfSecret, "sess_alice-gh");
+    const aliceCsrf = mintCsrfToken(harness.config.csrfSecret, `sess_${TEST_UID.alice}`);
 
     const aliceReq = (method: string, url: string, body?: unknown) =>
       makeOAuthReq(method, url, {
-        oauthUser: { username: "alice-gh" },
+        oauthUser: { providerUserId: TEST_UID.alice, username: "alice-gh" },
         csrfToken: aliceCsrf,
         body,
       });
@@ -238,11 +489,64 @@ describe("Adversarial Security Suite — Privilege Separation & Cross-Principal 
     expect(recall?.status).toBe(200);
     expect(bodyText(recall)).not.toContain("PRIVATE_ADMIN_SECRET");
 
+    // Cross-principal WorkspaceState & Relationship MUST NOT leak to non-admin (tps-flint #5)
+    const wsRes = mustResponse(await route(aliceReq("GET", "/obs/api/workspaces")));
+    expect(wsRes.status).toBe(200);
+    const wsBody = bodyText(wsRes);
+    expect(wsBody).toContain("ALICE_OWN_WORKSPACE");
+    expect(wsBody).not.toContain("FLINT_PRIVATE_WORKSPACE");
+
+    const flintDetailRes = mustResponse(await route(aliceReq("GET", "/obs/api/agents/flint")));
+    expect(flintDetailRes.status).toBe(200);
+    const flintDetail = JSON.parse(bodyText(flintDetailRes)) as {
+      credentials: unknown[];
+      relationships: unknown[];
+      workspaces: unknown[];
+    };
+    expect(flintDetail.credentials).toEqual([]);
+    expect(flintDetail.relationships).toEqual([]);
+    expect(flintDetail.workspaces).toEqual([]);
+
+    // Memory visibility/durability validation matches Flair (no "org", ephemeral must be private)
+    expect(
+      (
+        await route(
+          aliceReq("POST", "/obs/api/memories", {
+            content: "bad vis",
+            visibility: "org",
+            durability: "standard",
+          }),
+        )
+      )?.status,
+    ).toBe(400);
+    expect(
+      (
+        await route(
+          aliceReq("POST", "/obs/api/memories", {
+            content: "ephemeral shared",
+            visibility: "shared",
+            durability: "ephemeral",
+          }),
+        )
+      )?.status,
+    ).toBe(400);
+    expect(
+      (
+        await route(
+          aliceReq("POST", "/obs/api/memories", {
+            content: "ephemeral private ok",
+            visibility: "private",
+            durability: "ephemeral",
+          }),
+        )
+      )?.status,
+    ).toBe(201);
+
     // Cross-principal mutations refused
     expect(
       (await route(aliceReq("PATCH", "/obs/api/memories/mem_priv_nathan", { content: "pwned" })))
         ?.status,
-    ).toBe(403);
+    ).toBe(404);
     expect(
       (await route(aliceReq("POST", "/obs/api/memories/mem_priv_nathan/archive")))?.status,
     ).toBe(403);
@@ -290,10 +594,10 @@ describe("Adversarial Security Suite — Privilege Separation & Cross-Principal 
   test("admin self-deactivation footgun is blocked", async () => {
     const harness = createTestFlairHarness();
     const route = createApiRouter({ config: harness.config, flair: harness.gateway });
-    const csrf = mintCsrfToken(harness.config.csrfSecret, "sess_heskew");
+    const csrf = mintCsrfToken(harness.config.csrfSecret, `sess_${TEST_UID.nathan}`);
     const res = await route(
       makeOAuthReq("PATCH", "/obs/api/agents/nathan/status", {
-        oauthUser: { username: "heskew" },
+        oauthUser: { providerUserId: TEST_UID.nathan },
         csrfToken: csrf,
         body: { status: "deactivated" },
       }),
@@ -303,31 +607,29 @@ describe("Adversarial Security Suite — Privilege Separation & Cross-Principal 
   });
 });
 
-describe("Adversarial Security Suite — CSRF, Spoofing, Prototype Pollution, Context Safety & Redaction", () => {
+describe("Adversarial Security Suite — CSRF, Spoofing, Prototype Pollution, Context Safety, UI Store & Redaction", () => {
   test("CSRF verification rejects missing token, wrong token, cross-session token, cross-origin, and cross-site", async () => {
     const harness = createTestFlairHarness();
     const route = createApiRouter({ config: harness.config, flair: harness.gateway });
-    const validCsrf = mintCsrfToken(harness.config.csrfSecret, "sess_heskew");
-    const otherSessionCsrf = mintCsrfToken(harness.config.csrfSecret, "sess_alice-gh");
+    const validCsrf = mintCsrfToken(harness.config.csrfSecret, `sess_${TEST_UID.nathan}`);
+    const otherSessionCsrf = mintCsrfToken(harness.config.csrfSecret, `sess_${TEST_UID.alice}`);
 
-    // Missing CSRF header
     expect(
       (
         await route(
           makeOAuthReq("POST", "/obs/api/memories", {
-            oauthUser: { username: "heskew" },
+            oauthUser: { providerUserId: TEST_UID.nathan },
             body: { content: "x" },
           }),
         )
       )?.status,
     ).toBe(403);
 
-    // Wrong token
     expect(
       (
         await route(
           makeOAuthReq("POST", "/obs/api/memories", {
-            oauthUser: { username: "heskew" },
+            oauthUser: { providerUserId: TEST_UID.nathan },
             csrfToken: "tampered-token",
             body: { content: "x" },
           }),
@@ -335,12 +637,11 @@ describe("Adversarial Security Suite — CSRF, Spoofing, Prototype Pollution, Co
       )?.status,
     ).toBe(403);
 
-    // Another session's valid token
     expect(
       (
         await route(
           makeOAuthReq("POST", "/obs/api/memories", {
-            oauthUser: { username: "heskew" },
+            oauthUser: { providerUserId: TEST_UID.nathan },
             csrfToken: otherSessionCsrf,
             body: { content: "x" },
           }),
@@ -348,12 +649,11 @@ describe("Adversarial Security Suite — CSRF, Spoofing, Prototype Pollution, Co
       )?.status,
     ).toBe(403);
 
-    // Cross-origin
     expect(
       (
         await route(
           makeOAuthReq("POST", "/obs/api/memories", {
-            oauthUser: { username: "heskew" },
+            oauthUser: { providerUserId: TEST_UID.nathan },
             csrfToken: validCsrf,
             origin: "https://evil.attacker.example",
             body: { content: "x" },
@@ -362,12 +662,11 @@ describe("Adversarial Security Suite — CSRF, Spoofing, Prototype Pollution, Co
       )?.status,
     ).toBe(403);
 
-    // Null origin
     expect(
       (
         await route(
           makeOAuthReq("POST", "/obs/api/memories", {
-            oauthUser: { username: "heskew" },
+            oauthUser: { providerUserId: TEST_UID.nathan },
             csrfToken: validCsrf,
             origin: "null",
             body: { content: "x" },
@@ -376,12 +675,11 @@ describe("Adversarial Security Suite — CSRF, Spoofing, Prototype Pollution, Co
       )?.status,
     ).toBe(403);
 
-    // Cross-site Sec-Fetch-Site
     expect(
       (
         await route(
           makeOAuthReq("POST", "/obs/api/memories", {
-            oauthUser: { username: "heskew" },
+            oauthUser: { providerUserId: TEST_UID.nathan },
             csrfToken: validCsrf,
             secFetchSite: "cross-site",
             body: { content: "x" },
@@ -394,14 +692,13 @@ describe("Adversarial Security Suite — CSRF, Spoofing, Prototype Pollution, Co
   test("rejects authorship spoofing, immutable credential field edits, prototype pollution, oversized bodies, and non-JSON", async () => {
     const harness = createTestFlairHarness();
     const route = createApiRouter({ config: harness.config, flair: harness.gateway });
-    const aliceCsrf = mintCsrfToken(harness.config.csrfSecret, "sess_alice-gh");
+    const aliceCsrf = mintCsrfToken(harness.config.csrfSecret, `sess_${TEST_UID.alice}`);
 
-    // Authorship spoofing
     expect(
       (
         await route(
           makeOAuthReq("POST", "/obs/api/memories", {
-            oauthUser: { username: "alice-gh" },
+            oauthUser: { providerUserId: TEST_UID.alice },
             csrfToken: aliceCsrf,
             body: { agentId: "nathan", content: "forged" },
           }),
@@ -412,7 +709,7 @@ describe("Adversarial Security Suite — CSRF, Spoofing, Prototype Pollution, Co
       (
         await route(
           makeOAuthReq("POST", "/obs/api/events", {
-            oauthUser: { username: "alice-gh" },
+            oauthUser: { providerUserId: TEST_UID.alice },
             csrfToken: aliceCsrf,
             body: { authorId: "nathan", kind: "note", summary: "forged" },
           }),
@@ -420,12 +717,11 @@ describe("Adversarial Security Suite — CSRF, Spoofing, Prototype Pollution, Co
       )?.status,
     ).toBe(403);
 
-    // Immutable credential fields
     expect(
       (
         await route(
           makeOAuthReq("PATCH", "/obs/api/credentials/cred_idp_github_alice", {
-            oauthUser: { username: "alice-gh" },
+            oauthUser: { providerUserId: TEST_UID.alice },
             csrfToken: aliceCsrf,
             body: { principalId: "nathan" },
           }),
@@ -433,12 +729,11 @@ describe("Adversarial Security Suite — CSRF, Spoofing, Prototype Pollution, Co
       )?.status,
     ).toBe(403);
 
-    // Prototype pollution raw JSON
     expect(
       (
         await route(
           makeOAuthReq("POST", "/obs/api/memories", {
-            oauthUser: { username: "alice-gh" },
+            oauthUser: { providerUserId: TEST_UID.alice },
             csrfToken: aliceCsrf,
             rawBody: '{"content":"ok","__proto__":{"admin":true}}',
           }),
@@ -446,12 +741,11 @@ describe("Adversarial Security Suite — CSRF, Spoofing, Prototype Pollution, Co
       )?.status,
     ).toBe(400);
 
-    // Oversized body -> 413
     expect(
       (
         await route(
           makeOAuthReq("POST", "/obs/api/memories", {
-            oauthUser: { username: "alice-gh" },
+            oauthUser: { providerUserId: TEST_UID.alice },
             csrfToken: aliceCsrf,
             rawBody: JSON.stringify({ content: "A".repeat(70_000) }),
           }),
@@ -459,12 +753,11 @@ describe("Adversarial Security Suite — CSRF, Spoofing, Prototype Pollution, Co
       )?.status,
     ).toBe(413);
 
-    // Non-JSON content-type -> 415
     expect(
       (
         await route(
           makeOAuthReq("POST", "/obs/api/memories", {
-            oauthUser: { username: "alice-gh" },
+            oauthUser: { providerUserId: TEST_UID.alice },
             csrfToken: aliceCsrf,
             headers: { "content-type": "text/plain" },
             rawBody: "hello",
@@ -474,10 +767,28 @@ describe("Adversarial Security Suite — CSRF, Spoofing, Prototype Pollution, Co
     ).toBe(415);
   });
 
-  test("Flair in-process context constructors throw on empty principalId or non-admin escalation", () => {
+  test("Flair in-process context constructors delegate to @tpsdev-ai/flair without super_user fabrication", async () => {
     expect(() => buildFlairAgentContext("")).toThrow(FlairContextError);
     expect(() => buildFlairAgentContext("   ")).toThrow(FlairContextError);
     expect(() => buildFlairAgentContext(undefined as unknown as string)).toThrow(FlairContextError);
+
+    const agentCtx = buildFlairAgentContext("alice");
+    expect(agentCtx.request?.tpsAgent).toBe("alice");
+    expect(agentCtx.request?.tpsAgentIsAdmin).toBe(false);
+    expect("user" in agentCtx).toBe(false);
+
+    const adminCtx = buildFlairAdminContext({
+      id: "nathan",
+      name: "Nathan",
+      displayName: "Nathan",
+      kind: "human",
+      status: "active",
+      admin: true,
+    });
+    expect(adminCtx.request?.tpsAgent).toBe("nathan");
+    expect(adminCtx.request?.tpsAgentIsAdmin).toBe(true);
+    // Must NEVER fabricate Harper super_user role
+    expect("user" in adminCtx).toBe(false);
 
     expect(() =>
       buildFlairAdminContext({
@@ -501,9 +812,155 @@ describe("Adversarial Security Suite — CSRF, Spoofing, Prototype Pollution, Co
       }),
     ).toThrow(FlairContextError);
 
-    expect(() => openCollectionResource({}, { request: { tpsAgent: "" } })).toThrow(
+    await expect(openCollectionResource({}, { request: { tpsAgent: "" } })).rejects.toThrow(
       FlairContextError,
     );
+  });
+
+  test("UI store clears all principal-scoped signals on principal switch and drops stale in-flight responses", async () => {
+    const origFetch = globalThis.fetch;
+    resetPrincipalScopedState();
+
+    let resolveLateMemories!: (res: Response) => void;
+    const lateMemoriesPromise = new Promise<Response>((r) => {
+      resolveLateMemories = r;
+    });
+    let currentPrincipal = "nathan";
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/auth/session")) {
+        if (currentPrincipal === "nathan") {
+          return new Response(
+            JSON.stringify({
+              authenticated: true,
+              mapped: true,
+              csrfToken: "csrf_nathan",
+              providers: ["github"],
+              principal: {
+                id: "nathan",
+                name: "Nathan",
+                displayName: "Nathan",
+                kind: "human",
+                status: "active",
+                admin: true,
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            authenticated: true,
+            mapped: true,
+            csrfToken: "csrf_alice",
+            providers: ["github"],
+            principal: {
+              id: "alice",
+              name: "Alice",
+              displayName: "Alice",
+              kind: "human",
+              status: "active",
+              admin: false,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/capabilities")) {
+        return new Response(
+          JSON.stringify({
+            version: "0.2.0",
+            basePath: "/obs",
+            flair: { available: true },
+            adapters: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/overview")) {
+        return new Response(
+          JSON.stringify({
+            stats: {
+              totalPrincipals: 1,
+              activeOnline: 0,
+              idleCount: 0,
+              staleCount: 0,
+              offlineCount: 1,
+              unreadMessages: 0,
+              deadLetters: 0,
+              pendingCandidates: 0,
+            },
+            sectors: {
+              coding: 0,
+              reviewing: 0,
+              planning: 0,
+              debugging: 0,
+              idle: 0,
+              stale: 0,
+              offline: 1,
+            },
+            roster: [],
+            recentEvents: [],
+            generatedAt: "2026-12-03T20:00:00.000Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/memories")) {
+        return lateMemoriesPromise;
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      await bootConsole();
+      // Populate admin-only signals under Nathan
+      federationSig.value = { instance: null, peers: [], syncLogs: [], retries: [] };
+      candidatesSig.value = [
+        { id: "c1", agentId: "flint", content: "admin-cand", status: "pending", tags: [] },
+      ];
+
+      // Start an in-flight Nathan memory fetch that resolves AFTER switching to Alice
+      const inFlightNathan = refreshTabData("memory");
+
+      // Switch active principal to non-admin Alice
+      currentPrincipal = "alice";
+      await bootConsole();
+
+      // Admin signals must be wiped immediately upon principal switch
+      expect(federationSig.value).toBeNull();
+      expect(candidatesSig.value).toEqual([]);
+
+      // Now resolve Nathan's late memory fetch — must be discarded by sessionEpoch guard
+      resolveLateMemories(
+        new Response(
+          JSON.stringify({
+            memories: [
+              {
+                id: "mem_priv_nathan",
+                agentId: "nathan",
+                content: "PRIVATE_ADMIN_SECRET",
+                visibility: "private",
+                durability: "permanent",
+                tags: [],
+                archived: false,
+                createdAt: "2026-12-01T00:00:00.000Z",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+      await inFlightNathan;
+      expect(memoriesSig.value).toEqual([]);
+    } finally {
+      globalThis.fetch = origFetch;
+      resetPrincipalScopedState();
+    }
   });
 
   test("static asset server blocks all path traversal payloads and enforces strict security headers", () => {
@@ -539,7 +996,7 @@ describe("Adversarial Security Suite — CSRF, Spoofing, Prototype Pollution, Co
       "/obs/api/credentials",
     ]) {
       const res = mustResponse(
-        await route(makeOAuthReq("GET", url, { oauthUser: { username: "heskew" } })),
+        await route(makeOAuthReq("GET", url, { oauthUser: { providerUserId: TEST_UID.nathan } })),
       );
       expect(res.status).toBe(200);
       const raw = bodyText(res);

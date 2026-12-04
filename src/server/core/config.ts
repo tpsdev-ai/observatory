@@ -5,6 +5,8 @@ export interface ObservatoryConfig {
   readonly oauthProviders: readonly string[];
   readonly csrfSecret: string;
   readonly devLocalPrincipal: string | null;
+  readonly devLocalToken: string | null;
+  readonly devLoopbackListenerOnly: boolean;
   readonly idleThresholdMs: number;
   readonly offlineThresholdMs: number;
   readonly maxBodyBytes: number;
@@ -14,6 +16,12 @@ export interface ObservatoryConfig {
 const VALID_BASE_SEGMENT = /^[a-z0-9][a-z0-9_-]*$/i;
 const VALID_PROVIDER = /^[a-z0-9][a-z0-9_-]*$/i;
 const VALID_AGENT_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const LOOPBACK_BIND_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+export function isLoopbackBindHost(raw: string | undefined): boolean {
+  if (!raw) return false;
+  return LOOPBACK_BIND_HOSTS.has(raw.trim().toLowerCase());
+}
 
 /**
  * Normalize and validate OBSERVATORY_BASE_PATH.
@@ -77,31 +85,63 @@ function parsePositiveInt(
   min: number,
   max: number,
 ): number {
-  if (!raw) return fallback;
+  const clampedFallback = Math.min(Math.max(fallback, min), max);
+  if (!raw) return clampedFallback;
   const n = Number(raw);
   if (!Number.isFinite(n) || !Number.isInteger(n) || n < min || n > max) {
-    return fallback;
+    return clampedFallback;
   }
   return n;
 }
 
+export interface LoadConfigOptions {
+  readonly version?: string;
+  readonly loopbackListenerOnly?: boolean;
+}
+
 export function loadConfig(
   env: Readonly<Record<string, string | undefined>> = process.env,
-  version = "0.2.0",
+  versionOrOpts: string | LoadConfigOptions = "0.2.0",
 ): ObservatoryConfig {
+  const opts: LoadConfigOptions =
+    typeof versionOrOpts === "string" ? { version: versionOrOpts } : versionOrOpts;
+  const version = opts.version ?? "0.2.0";
   const basePath = normalizeBasePath(env.OBSERVATORY_BASE_PATH);
   const oauthProviders = parseOAuthProviders(env);
 
+  // Require an explicit shared secret across all Harper workers so CSRF tokens
+  // never diverge between threads (tps-flint #8).
   const envCsrf = env.OBSERVATORY_CSRF_SECRET?.trim();
-  if (envCsrf && envCsrf.length < 32) {
-    throw new Error("OBSERVATORY_CSRF_SECRET must be at least 32 characters when explicitly set");
+  if (!envCsrf || envCsrf.length < 32) {
+    throw new Error(
+      "OBSERVATORY_CSRF_SECRET is required and must be at least 32 characters (shared across Harper workers)",
+    );
   }
-  const csrfSecret = envCsrf || randomBytes(32).toString("hex");
 
   const rawDevPrincipal = env.OBSERVATORY_DEV_LOCAL_PRINCIPAL?.trim() || null;
   if (rawDevPrincipal && !VALID_AGENT_ID.test(rawDevPrincipal)) {
     throw new Error(`Invalid OBSERVATORY_DEV_LOCAL_PRINCIPAL: "${rawDevPrincipal}"`);
   }
+
+  let devLocalToken: string | null = null;
+  if (rawDevPrincipal) {
+    const explicitDevToken = env.OBSERVATORY_DEV_LOCAL_TOKEN?.trim();
+    if (explicitDevToken !== undefined && explicitDevToken.length > 0) {
+      if (explicitDevToken.length < 24) {
+        throw new Error(
+          "OBSERVATORY_DEV_LOCAL_TOKEN must be at least 24 characters when explicitly set",
+        );
+      }
+      devLocalToken = explicitDevToken;
+    } else {
+      devLocalToken = randomBytes(24).toString("base64url");
+    }
+  }
+
+  const envBindHost = env.HTTP_HOST ?? env.HARPER_HTTP_HOST;
+  const devLoopbackListenerOnly =
+    opts.loopbackListenerOnly ??
+    (envBindHost !== undefined ? isLoopbackBindHost(envBindHost) : false);
 
   const idleThresholdMs = parsePositiveInt(
     env.PRESENCE_IDLE_THRESHOLD_MS,
@@ -120,8 +160,10 @@ export function loadConfig(
   return Object.freeze({
     basePath,
     oauthProviders: Object.freeze(oauthProviders),
-    csrfSecret,
+    csrfSecret: envCsrf,
     devLocalPrincipal: rawDevPrincipal,
+    devLocalToken,
+    devLoopbackListenerOnly,
     idleThresholdMs,
     offlineThresholdMs,
     maxBodyBytes,

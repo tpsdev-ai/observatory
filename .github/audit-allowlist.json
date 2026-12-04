@@ -124,58 +124,6 @@
       "added": "2026-12-03",
       "expires": "2027-01-16",
       "removeWhen": "harper's transitive @fastify/static resolves a patched minimatch release."
-    },
-    {
-      "ghsa": "GHSA-4528-x5fx-h6hg",
-      "package": "joi",
-      "severity": "high",
-      "class": "vendor-pinned",
-      "sources": ["bun"],
-      "approvedBy": "tps-observatory-rework",
-      "introducedBy": "harper -> joi",
-      "reason": "Exact pin of harper 5.3.6 (joi 17.13.8, matching @tpsdev-ai/flair 0.63.1). Observatory does not import joi.",
-      "added": "2026-12-04",
-      "expires": "2027-01-16",
-      "removeWhen": "harper moves to joi >=17.13.9 and observatory upgrades its harper pin alongside flair."
-    },
-    {
-      "ghsa": "GHSA-3f7j-7jwc-fxfj",
-      "package": "systeminformation",
-      "severity": "high",
-      "class": "vendor-pinned",
-      "sources": ["bun"],
-      "approvedBy": "tps-observatory-rework",
-      "introducedBy": "harper -> systeminformation",
-      "reason": "Exact pin of harper 5.3.6 (systeminformation 5.33.13, matching @tpsdev-ai/flair 0.63.1). Advisory targets Windows services() and Observatory does not import systeminformation.",
-      "added": "2026-12-04",
-      "expires": "2027-01-16",
-      "removeWhen": "harper moves to systeminformation >=5.33.16 and observatory upgrades its harper pin alongside flair."
-    },
-    {
-      "ghsa": "GHSA-4vjg-vx72-qq4g",
-      "package": "systeminformation",
-      "severity": "low",
-      "class": "vendor-pinned",
-      "sources": ["bun"],
-      "approvedBy": "tps-observatory-rework",
-      "introducedBy": "harper -> systeminformation",
-      "reason": "Exact pin of harper 5.3.6 (systeminformation 5.33.13, matching @tpsdev-ai/flair 0.63.1). Observatory does not import systeminformation.",
-      "added": "2026-12-04",
-      "expires": "2027-01-16",
-      "removeWhen": "harper moves to systeminformation >=5.33.14 and observatory upgrades its harper pin alongside flair."
-    },
-    {
-      "ghsa": "GHSA-37g9-w4hg-h9qr",
-      "package": "ws",
-      "severity": "high",
-      "class": "vendor-pinned",
-      "sources": ["bun"],
-      "approvedBy": "tps-observatory-rework",
-      "introducedBy": "harper -> ws",
-      "reason": "Exact pin of harper 5.3.6 (ws 8.21.3, matching @tpsdev-ai/flair 0.63.1; happy-dom ^8.21.0 shares this resolved version). Observatory does not import ws directly.",
-      "added": "2026-12-04",
-      "expires": "2027-01-16",
-      "removeWhen": "harper moves to ws >=8.23.0 and observatory upgrades its harper pin alongside flair."
     }
   ]
 }

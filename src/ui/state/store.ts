@@ -66,6 +66,44 @@ export const principalSig = computed(() =>
 export const isAdminSig = computed(() => principalSig.value?.admin === true);
 
 let toastSeq = 1;
+let sessionEpoch = 0;
+let activePrincipalId: string | null = null;
+
+/**
+ * Reset all principal-scoped domain signals and advance the session epoch so
+ * late responses started under a previous principal can never repopulate state.
+ */
+export function resetPrincipalScopedState(): void {
+  sessionEpoch++;
+  capabilitiesSig.value = null;
+  overviewSig.value = null;
+  agentsSig.value = [];
+  selectedAgentIdSig.value = null;
+  agentDetailSig.value = null;
+  credentialsSig.value = [];
+  memoriesSig.value = [];
+  candidatesSig.value = [];
+  soulEntriesSig.value = [];
+  skillsSig.value = [];
+  messagesSig.value = [];
+  eventsSig.value = [];
+  workspacesSig.value = [];
+  federationSig.value = null;
+  instanceSig.value = null;
+  lastSyncAtSig.value = null;
+  activeTabSig.value = "overview";
+}
+
+function applySessionState(next: SessionState): number {
+  const nextPrincipalId = next.authenticated && next.mapped ? (next.principal?.id ?? null) : null;
+  if (nextPrincipalId !== activePrincipalId) {
+    resetPrincipalScopedState();
+    activePrincipalId = nextPrincipalId;
+  }
+  sessionSig.value = next;
+  api.setCsrfToken(next.csrfToken ?? null);
+  return sessionEpoch;
+}
 
 export function pushToast(kind: ToastMessage["kind"], text: string): void {
   const id = toastSeq++;
@@ -99,13 +137,13 @@ export async function bootConsole(): Promise<void> {
   loadingBootSig.value = true;
   try {
     const sess = await api.get<SessionState>("/auth/session");
-    sessionSig.value = sess;
-    api.setCsrfToken(sess.csrfToken ?? null);
+    const epoch = applySessionState(sess);
     if (sess.authenticated && sess.mapped) {
       const [caps, ov] = await Promise.all([
         api.get<Capabilities>("/capabilities"),
         api.get<OverviewPayload>("/overview"),
       ]);
+      if (epoch !== sessionEpoch) return;
       capabilitiesSig.value = caps;
       overviewSig.value = ov;
       agentsSig.value = ov.roster;
@@ -114,14 +152,14 @@ export async function bootConsole(): Promise<void> {
     }
   } catch (err) {
     const msg = err instanceof ApiError ? err.message : "Failed to connect to Observatory API";
-    sessionSig.value = {
+    applySessionState({
       authenticated: false,
       mapped: false,
       error: msg,
       code: err instanceof ApiError ? err.code : "network_error",
       providers: [],
       basePath,
-    };
+    });
   } finally {
     loadingBootSig.value = false;
   }
@@ -129,7 +167,9 @@ export async function bootConsole(): Promise<void> {
 
 export async function refreshOverview(): Promise<void> {
   if (!principalSig.value) return;
+  const epoch = sessionEpoch;
   const ov = await api.get<OverviewPayload>("/overview");
+  if (epoch !== sessionEpoch) return;
   overviewSig.value = ov;
   agentsSig.value = ov.roster;
   eventsSig.value = ov.recentEvents;
@@ -138,25 +178,30 @@ export async function refreshOverview(): Promise<void> {
 
 export async function refreshAgents(): Promise<void> {
   if (!principalSig.value) return;
+  const epoch = sessionEpoch;
   const [agentsRes, credsRes] = await Promise.all([
     api.get<{ agents: readonly Agent[] }>("/agents"),
     api.get<{ credentials: readonly Credential[] }>("/credentials"),
   ]);
+  if (epoch !== sessionEpoch) return;
   agentsSig.value = agentsRes.agents;
   credentialsSig.value = credsRes.credentials;
   lastSyncAtSig.value = new Date().toLocaleTimeString();
 }
 
 export async function openAgentDossier(agentId: string): Promise<void> {
+  const epoch = sessionEpoch;
   selectedAgentIdSig.value = agentId;
   agentDetailSig.value = null;
   tacticalAudio.play("lock");
   try {
     const detail = await api.get<AgentDetailPayload>(`/agents/${encodeURIComponent(agentId)}`);
+    if (epoch !== sessionEpoch) return;
     if (selectedAgentIdSig.value === agentId) {
       agentDetailSig.value = detail;
     }
   } catch (err) {
+    if (epoch !== sessionEpoch) return;
     pushToast("error", err instanceof Error ? err.message : "Failed to load principal dossier");
   }
 }
@@ -176,25 +221,27 @@ export async function refreshMemoryBank(filters?: {
   readonly includeArchived?: boolean;
 }): Promise<void> {
   if (!principalSig.value) return;
+  const epoch = sessionEpoch;
   const tasks: Promise<unknown>[] = [
     api.get<{ memories: readonly Memory[] }>("/memories", filters).then((r) => {
-      memoriesSig.value = r.memories;
+      if (epoch === sessionEpoch) memoriesSig.value = r.memories;
     }),
     api.get<{ entries: readonly SoulEntry[] }>("/soul").then((r) => {
-      soulEntriesSig.value = r.entries;
+      if (epoch === sessionEpoch) soulEntriesSig.value = r.entries;
     }),
     api.get<{ skills: readonly SkillAssignment[] }>("/skills").then((r) => {
-      skillsSig.value = r.skills;
+      if (epoch === sessionEpoch) skillsSig.value = r.skills;
     }),
   ];
   if (isAdminSig.value) {
     tasks.push(
       api.get<{ candidates: readonly MemoryCandidate[] }>("/candidates").then((r) => {
-        candidatesSig.value = r.candidates;
+        if (epoch === sessionEpoch) candidatesSig.value = r.candidates;
       }),
     );
   }
   await Promise.all(tasks);
+  if (epoch !== sessionEpoch) return;
   lastSyncAtSig.value = new Date().toLocaleTimeString();
 }
 
@@ -202,17 +249,21 @@ export async function refreshMessages(
   box: "all" | "inbox" | "sent" | "deadletter" = "all",
 ): Promise<void> {
   if (!principalSig.value) return;
+  const epoch = sessionEpoch;
   const res = await api.get<{ messages: readonly RelayMessage[] }>("/messages", { box });
+  if (epoch !== sessionEpoch) return;
   messagesSig.value = res.messages;
   lastSyncAtSig.value = new Date().toLocaleTimeString();
 }
 
 export async function refreshActivity(): Promise<void> {
   if (!principalSig.value) return;
+  const epoch = sessionEpoch;
   const [evRes, wsRes] = await Promise.all([
     api.get<{ events: readonly OrgEvent[] }>("/events"),
     api.get<{ workspaces: readonly WorkspaceState[] }>("/workspaces"),
   ]);
+  if (epoch !== sessionEpoch) return;
   eventsSig.value = evRes.events;
   workspacesSig.value = wsRes.workspaces;
   lastSyncAtSig.value = new Date().toLocaleTimeString();
@@ -220,16 +271,19 @@ export async function refreshActivity(): Promise<void> {
 
 export async function refreshFederation(): Promise<void> {
   if (!isAdminSig.value) return;
+  const epoch = sessionEpoch;
   const [fed, inst] = await Promise.all([
     api.get<FederationPayload>("/ops/federation"),
     api.get<InstancePayload>("/ops/instance"),
   ]);
+  if (epoch !== sessionEpoch) return;
   federationSig.value = fed;
   instanceSig.value = inst;
   lastSyncAtSig.value = new Date().toLocaleTimeString();
 }
 
 export async function refreshTabData(tab: ActiveTab): Promise<void> {
+  const epoch = sessionEpoch;
   try {
     if (tab === "overview") await refreshOverview();
     else if (tab === "agents") await refreshAgents();
@@ -238,6 +292,7 @@ export async function refreshTabData(tab: ActiveTab): Promise<void> {
     else if (tab === "activity") await refreshActivity();
     else if (tab === "federation") await refreshFederation();
   } catch (err) {
+    if (epoch !== sessionEpoch) return;
     if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
       void bootConsole();
       return;
@@ -258,6 +313,8 @@ export async function logout(): Promise<void> {
   } catch {
     // Proceed to refresh session state even if server logout errors.
   }
+  resetPrincipalScopedState();
+  activePrincipalId = null;
   await bootConsole();
 }
 

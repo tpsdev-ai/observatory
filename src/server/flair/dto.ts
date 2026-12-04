@@ -1,4 +1,4 @@
-import { isPrincipalDeactivated } from "../core/auth.js";
+import { isFlairAdmin, isPrincipalDeactivated } from "../core/auth.js";
 import type {
   AgentDto,
   CredentialDto,
@@ -10,6 +10,7 @@ import type {
   OrgEventDto,
   PeerDto,
   PrincipalKind,
+  RawAgentRecord,
   RelationshipDto,
   SkillAssignmentDto,
   SoulEntryDto,
@@ -50,14 +51,15 @@ export function projectAgent(row: LooseRecord): AgentDto | null {
   const kind: PrincipalKind = row.kind === "human" ? "human" : "agent";
   const name = optStr(row.name, 120) ?? id;
   const displayName = optStr(row.displayName, 120) ?? name;
+  const agentRow = row as RawAgentRecord;
   return {
     id,
     name,
     displayName,
     kind,
     role: optStr(row.role, 120),
-    status: isPrincipalDeactivated(row) ? "deactivated" : "active",
-    admin: row.admin === true,
+    status: isPrincipalDeactivated(agentRow) ? "deactivated" : "active",
+    admin: isFlairAdmin(id, agentRow),
     runtime: optStr(row.runtime, 64),
     subjects: strArray(row.subjects, 30, 64),
     createdAt: optStr(row.createdAt, 64),
@@ -92,16 +94,25 @@ export function projectCredential(row: LooseRecord): CredentialDto | null {
 
 export function projectRelationship(row: LooseRecord): RelationshipDto | null {
   const id = optStr(row.id);
-  const fromId = optStr(row.fromId) ?? optStr(row.agentId) ?? optStr(row.sourceId);
-  const toId = optStr(row.toId) ?? optStr(row.targetId) ?? optStr(row.otherId);
+  // Flair Relationship schema uses subject / predicate / object / confidence.
+  const fromId =
+    optStr(row.subject) ?? optStr(row.fromId) ?? optStr(row.agentId) ?? optStr(row.sourceId);
+  const toId =
+    optStr(row.object) ?? optStr(row.toId) ?? optStr(row.targetId) ?? optStr(row.otherId);
   if (!id || !fromId || !toId) return null;
+  const weight =
+    typeof row.confidence === "number"
+      ? row.confidence
+      : typeof row.weight === "number"
+        ? row.weight
+        : undefined;
   return {
     id,
     fromId,
     toId,
-    kind: optStr(row.kind, 64) ?? optStr(row.type, 64) ?? "related",
-    weight: typeof row.weight === "number" ? row.weight : undefined,
-    updatedAt: optStr(row.updatedAt, 64),
+    kind: optStr(row.predicate, 64) ?? optStr(row.kind, 64) ?? optStr(row.type, 64) ?? "related",
+    weight,
+    updatedAt: optStr(row.updatedAt, 64) ?? optStr(row.createdAt, 64),
   };
 }
 
@@ -142,7 +153,7 @@ export function projectMemory(row: LooseRecord): MemoryDto | null {
     id,
     agentId,
     content: typeof row.content === "string" ? row.content : "",
-    visibility: optStr(row.visibility, 32) ?? "org",
+    visibility: optStr(row.visibility, 32) ?? "shared",
     durability: optStr(row.durability, 32) ?? "standard",
     tags: strArray(row.tags, 30, 64),
     archived: row.archived === true || row.status === "archived",
@@ -158,15 +169,23 @@ export function projectMemoryCandidate(row: LooseRecord): MemoryCandidateDto | n
   const id = optStr(row.id);
   const agentId = optStr(row.agentId);
   if (!id || !agentId) return null;
+  // Flair MemoryCandidate schema stores `claim`, `generatedAt`, `reviewRationale`, `scopeTag`.
+  const content =
+    typeof row.claim === "string" ? row.claim : typeof row.content === "string" ? row.content : "";
+  const tags = strArray(row.tags, 20, 64);
+  const scopeTag = optStr(row.scopeTag, 64);
+  if (scopeTag && !tags.includes(scopeTag)) {
+    tags.push(scopeTag);
+  }
   return {
     id,
     agentId,
-    content: typeof row.content === "string" ? row.content : "",
+    content,
     status: optStr(row.status, 32) ?? "pending",
     durability: optStr(row.durability, 32),
-    tags: strArray(row.tags, 20, 64),
-    reason: optStr(row.reason, 300),
-    createdAt: optStr(row.createdAt, 64),
+    tags,
+    reason: optStr(row.reviewRationale, 300) ?? optStr(row.reason, 300),
+    createdAt: optStr(row.generatedAt, 64) ?? optStr(row.createdAt, 64),
   };
 }
 
@@ -180,22 +199,22 @@ export function projectSoulEntry(row: LooseRecord): SoulEntryDto | null {
     agentId,
     key,
     value: typeof row.value === "string" ? row.value : "",
-    updatedAt: optStr(row.updatedAt, 64),
+    updatedAt: optStr(row.updatedAt, 64) ?? optStr(row.createdAt, 64),
   };
 }
 
 export function projectSkillAssignment(row: LooseRecord): SkillAssignmentDto | null {
   const id = optStr(row.id);
   const agentId = optStr(row.agentId) ?? optStr(row.principalId) ?? "*";
-  const skillId = optStr(row.skillId) ?? optStr(row.skill) ?? id;
+  const skillId = optStr(row.skillName) ?? optStr(row.skillId) ?? optStr(row.skill) ?? id;
   if (!id || !skillId) return null;
   return {
     id,
     agentId,
     skillId,
-    scope: optStr(row.scope, 64),
+    scope: optStr(row.priority, 64) ?? optStr(row.scope, 64),
     status: optStr(row.status, 32) ?? "active",
-    updatedAt: optStr(row.updatedAt, 64),
+    updatedAt: optStr(row.updatedAt, 64) ?? optStr(row.createdAt, 64),
   };
 }
 
@@ -272,7 +291,7 @@ export function projectInstance(row: LooseRecord): InstanceDto | null {
     id,
     name: optStr(row.name, 120),
     role: optStr(row.role, 32),
-    publicUrl: optStr(row.publicUrl, 256),
+    publicUrl: optStr(row.fabricEndpoint, 256) ?? optStr(row.publicUrl, 256),
     flairVersion: optStr(row.flairVersion, 64),
     harperVersion: optStr(row.harperVersion, 64),
     createdAt: optStr(row.createdAt, 64),
@@ -285,10 +304,10 @@ export function projectPeer(row: LooseRecord): PeerDto | null {
   return {
     id,
     name: optStr(row.name, 120),
-    url: optStr(row.url, 256),
+    url: optStr(row.endpoint, 256) ?? optStr(row.url, 256),
     status: optStr(row.status, 32) ?? "unknown",
     lastSyncAt: optStr(row.lastSyncAt, 64),
-    direction: optStr(row.direction, 32),
+    direction: optStr(row.direction, 32) ?? optStr(row.role, 32),
     updatedAt: optStr(row.updatedAt, 64),
   };
 }

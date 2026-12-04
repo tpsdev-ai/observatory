@@ -1,16 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import { AdapterRegistry, buildCapabilities } from "../../src/server/core/adapters.js";
 import {
+  isLoopbackBindHost,
   loadConfig,
   normalizeBasePath,
   parseOAuthProviders,
 } from "../../src/server/core/config.js";
+import { resolveUiDistDir } from "../../src/server/core/handler.js";
 import {
   derivePresenceStatus,
   projectPresence,
   summarizeSectors,
 } from "../../src/server/core/presence.js";
-import { createTestFlairHarness } from "../helpers/mock-flair.js";
+import { createTestFlairHarness, TEST_CSRF_SECRET } from "../helpers/mock-flair.js";
 
 describe("Config normalization and validation", () => {
   test("normalizeBasePath accepts valid prefixes and strips trailing slashes", () => {
@@ -44,21 +46,59 @@ describe("Config normalization and validation", () => {
     ).toEqual(["okta", "github"]);
   });
 
-  test("loadConfig enforces minimum CSRF secret length and valid dev principal id", () => {
+  test("loadConfig requires explicit OBSERVATORY_CSRF_SECRET (>= 32 chars) and validates dev mode options", () => {
+    // Missing CSRF secret must refuse to boot (multi-worker safety)
+    expect(() => loadConfig({})).toThrow(/OBSERVATORY_CSRF_SECRET/);
     expect(() => loadConfig({ OBSERVATORY_CSRF_SECRET: "too-short" })).toThrow();
-    expect(() => loadConfig({ OBSERVATORY_DEV_LOCAL_PRINCIPAL: "../admin" })).toThrow();
+    expect(() =>
+      loadConfig({
+        OBSERVATORY_CSRF_SECRET: TEST_CSRF_SECRET,
+        OBSERVATORY_DEV_LOCAL_PRINCIPAL: "../admin",
+      }),
+    ).toThrow();
+    expect(() =>
+      loadConfig({
+        OBSERVATORY_CSRF_SECRET: TEST_CSRF_SECRET,
+        OBSERVATORY_DEV_LOCAL_PRINCIPAL: "alice",
+        OBSERVATORY_DEV_LOCAL_TOKEN: "short-token",
+      }),
+    ).toThrow(/OBSERVATORY_DEV_LOCAL_TOKEN/);
 
     const cfg = loadConfig({
       OBSERVATORY_BASE_PATH: "/obs",
-      OBSERVATORY_DEV_LOCAL_PRINCIPAL: "nathan",
+      OBSERVATORY_CSRF_SECRET: TEST_CSRF_SECRET,
+      OBSERVATORY_DEV_LOCAL_PRINCIPAL: "alice",
+      HTTP_HOST: "127.0.0.1",
       PRESENCE_IDLE_THRESHOLD_MS: "60000",
       PRESENCE_OFFLINE_THRESHOLD_MS: "300000",
     });
     expect(cfg.basePath).toBe("/obs");
-    expect(cfg.devLocalPrincipal).toBe("nathan");
+    expect(cfg.devLocalPrincipal).toBe("alice");
+    expect(cfg.devLocalToken?.length).toBeGreaterThanOrEqual(24);
+    expect(cfg.devLoopbackListenerOnly).toBe(true);
     expect(cfg.idleThresholdMs).toBe(60_000);
     expect(cfg.offlineThresholdMs).toBe(300_000);
-    expect(cfg.csrfSecret.length).toBeGreaterThanOrEqual(32);
+    expect(cfg.csrfSecret).toBe(TEST_CSRF_SECRET);
+
+    expect(isLoopbackBindHost("127.0.0.1")).toBe(true);
+    expect(isLoopbackBindHost("::1")).toBe(true);
+    expect(isLoopbackBindHost("0.0.0.0")).toBe(false);
+    expect(isLoopbackBindHost(undefined)).toBe(false);
+  });
+
+  test("loadConfig clamps offlineThresholdMs >= idleThresholdMs when idle threshold exceeds default 600s", () => {
+    const cfg = loadConfig({
+      OBSERVATORY_CSRF_SECRET: TEST_CSRF_SECRET,
+      PRESENCE_IDLE_THRESHOLD_MS: "900000",
+    });
+    expect(cfg.idleThresholdMs).toBe(900_000);
+    expect(cfg.offlineThresholdMs).toBe(900_000);
+    expect(cfg.offlineThresholdMs).toBeGreaterThanOrEqual(cfg.idleThresholdMs);
+  });
+
+  test("resolveUiDistDir resolves dist/ui even when running from TypeScript source", () => {
+    const dir = resolveUiDistDir();
+    expect(dir.endsWith("/dist/ui") || dir.endsWith("\\dist\\ui")).toBe(true);
   });
 });
 
@@ -90,7 +130,7 @@ describe("Server-side presence staleness derivation", () => {
     expect(stale?.currentTask?.length).toBe(200);
   });
 
-  test("summarizeSectors counts each sector and accounts for principals without presence rows", () => {
+  test("summarizeSectors places idle-status agents into idle bucket even when last activity was non-idle", () => {
     const summary = summarizeSectors(
       [
         {
@@ -104,6 +144,18 @@ describe("Server-side presence staleness derivation", () => {
           harperVersion: null,
           originatorInstanceId: null,
           ageMs: 5_000,
+        },
+        {
+          agentId: "kern",
+          status: "idle",
+          activity: "reviewing",
+          currentTask: "stalled review",
+          lastHeartbeatAt: now - 180_000,
+          activityUpdatedAt: now - 180_000,
+          flairVersion: null,
+          harperVersion: null,
+          originatorInstanceId: null,
+          ageMs: 180_000,
         },
         {
           agentId: "sherlock",
@@ -125,17 +177,17 @@ describe("Server-side presence staleness derivation", () => {
       reviewing: 0,
       planning: 0,
       debugging: 0,
-      idle: 0,
+      idle: 1,
       stale: 1,
-      offline: 3,
+      offline: 2,
     });
   });
 });
 
 describe("Progressive ConsoleAdapter registry", () => {
-  test("Flair-only mode works with zero adapters and failing adapters degrade cleanly", async () => {
+  test("Flair-only mode works with zero adapters, failing/hanging adapters degrade cleanly", async () => {
     const harness = createTestFlairHarness();
-    const registry = new AdapterRegistry();
+    const registry = new AdapterRegistry({ detectTimeoutMs: 50 });
 
     const capsEmpty = await buildCapabilities(harness.config, harness.gateway, registry);
     expect(capsEmpty.flair.available).toBe(true);
@@ -151,7 +203,7 @@ describe("Progressive ConsoleAdapter registry", () => {
       handle: async () => null,
     });
     registry.register({
-      id: "broken-adapter",
+      id: "broken-detect",
       label: "Broken",
       version: "0.1.0",
       description: "Throws in detect",
@@ -159,6 +211,26 @@ describe("Progressive ConsoleAdapter registry", () => {
         throw new Error("boom");
       },
       getFeatures: () => [],
+      handle: async () => null,
+    });
+    registry.register({
+      id: "broken-features",
+      label: "Broken Features",
+      version: "0.1.0",
+      description: "Throws in getFeatures",
+      detect: () => true,
+      getFeatures: () => {
+        throw new Error("features failed");
+      },
+      handle: async () => null,
+    });
+    registry.register({
+      id: "hanging-adapter",
+      label: "Hanging",
+      version: "0.1.0",
+      description: "Never resolves detect()",
+      detect: () => new Promise<boolean>(() => {}),
+      getFeatures: () => ["never"],
       handle: async () => null,
     });
 

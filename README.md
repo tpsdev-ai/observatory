@@ -21,10 +21,10 @@ Works **100% Flair-only** out of the box, with a progressive `ConsoleAdapter` se
 ## Security Model
 
 - **Zero raw `@export` tables**: All browser traffic flows through the prefix-scoped BFF (`/obs/api/*`).
-- **Fail-closed OAuth → Flair Principal mapping**: Authenticates via `@harperfast/oauth` sessions and re-verifies `Credential(kind: "idp", status: "active")` + active `Agent` (`status !== "deactivated"`) on **every** request (`401` unauth, `403` unmapped/revoked/deactivated, `503` storage error).
-- **Flair in-process context guards**: Runtime-enforced `buildFlairAgentContext()` / `buildFlairAdminContext()` throw on missing/blank IDs or non-admin calls so a bug can never fall through to Flair's unfiltered `internal` verdict.
-- **CSRF defense-in-depth**: Every mutating request (`POST`/`PUT`/`PATCH`/`DELETE`) requires same-origin `Origin` + `Sec-Fetch-Site` validation and a constant-time verified session-bound `X-TPS-CSRF` HMAC token.
-- **Browser & transport hardening**: Strict CSP (`script-src 'self'`, zero `'unsafe-inline'`, zero remote CDNs), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` on API responses, two-phase body size caps, prototype-pollution rejection, allowlist DTO redaction, and a boot-time canonical static asset manifest (path traversal impossible by construction).
+- **Fail-closed OAuth → Flair Principal mapping**: Authenticates via `@harperfast/oauth` sessions keyed strictly on immutable `(session.oauth.providerConfigId, session.oauthUser.providerUserId)` (refusing mutable username fallback and untrusted provenance), re-verifying unambiguous active `Credential(kind: "idp")` + active `Agent` (`status === "active"` or omitted) + Flair's exact admin predicate (`role === "admin"` or `FLAIR_ADMIN_AGENTS`) on **every** request (`401` unauth, `403` unmapped/ambiguous/revoked/deactivated, `503` storage error).
+- **Direct `@tpsdev-ai/flair` in-process integration**: Every read and write routes through `new Flair(server)` and Flair's registered resource classes using `@tpsdev-ai/flair`'s `agentContext` / `adminContext` / `collectionResource` — zero raw `databases.flair.*.put()`/`delete()` writes and zero Harper `super_user` context fabrication.
+- **CSRF defense-in-depth**: Every mutating request (`POST`/`PUT`/`PATCH`/`DELETE`) requires same-origin `Origin` + `Sec-Fetch-Site` validation and a constant-time verified session-bound `X-TPS-CSRF` HMAC token backed by a required `OBSERVATORY_CSRF_SECRET`.
+- **Browser & transport hardening**: Strict CSP (`script-src 'self'`, zero `'unsafe-inline'`, zero remote CDNs), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` on API responses, two-phase body size caps, prototype-pollution rejection, allowlist DTO redaction, principal-switch UI state reset, and a boot-time canonical static asset manifest (path traversal impossible by construction).
 
 ---
 
@@ -32,12 +32,13 @@ Works **100% Flair-only** out of the box, with a progressive `ConsoleAdapter` se
 
 | Environment Variable | Default | Purpose |
 |---|---|---|
+| `OBSERVATORY_CSRF_SECRET` | **Required** (`>= 32` chars) | Shared HMAC secret across all Harper worker threads for session-bound CSRF tokens; component refuses to boot if unset or `< 32` chars |
 | `OBSERVATORY_BASE_PATH` | `/obs` | Route mount prefix (must be non-root, e.g. `/obs` or `/console`) |
 | `OBSERVATORY_OAUTH_PROVIDERS` | *(inferred from `OAUTH_*_CLIENT_ID`)* | Comma-separated `@harperfast/oauth` provider IDs (e.g. `github,google`) |
-| `OBSERVATORY_CSRF_SECRET` | *(random 32-byte boot secret)* | Shared >=32-char HMAC secret recommended for multi-worker Harper instances |
-| `OBSERVATORY_DEV_LOCAL_PRINCIPAL` | *(unset / OFF)* | **Local dev only:** authenticates as this Flair principal **strictly** on direct loopback (`127.0.0.1` / `::1`) with `localhost` Host and zero proxy forwarding headers (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`) |
+| `OBSERVATORY_DEV_LOCAL_PRINCIPAL` | *(unset / OFF)* | **Local dev only (non-admin principals only):** authenticates as this Flair principal **strictly** when Harper is bound to a loopback host (`127.0.0.1` / `::1`), request arrives directly on loopback with `localhost` Host, zero proxy headers, AND a valid per-boot `X-TPS-Dev-Token` header or `tps_obs_dev_token` cookie |
+| `OBSERVATORY_DEV_LOCAL_TOKEN` | *(random 24-byte boot token printed to stderr)* | Explicit `>= 24`-char token required with `OBSERVATORY_DEV_LOCAL_PRINCIPAL` |
 | `PRESENCE_IDLE_THRESHOLD_MS` | `90000` | Heartbeat age before a principal transitions to `idle` |
-| `PRESENCE_OFFLINE_THRESHOLD_MS` | `600000` | Heartbeat age before a principal transitions to `stale` |
+| `PRESENCE_OFFLINE_THRESHOLD_MS` | `600000` | Heartbeat age before a principal transitions to `stale` (clamped `>= idleThresholdMs`) |
 
 ---
 
@@ -51,7 +52,7 @@ bun run build
 # Fast unit + adversarial security tests
 bun run test
 
-# Real Harper v5.3.6 co-hosted integration tests
+# Real Harper v5.3.6 + real @tpsdev-ai/flair + real @harperfast/oauth integration tests
 bun run test:integration
 
 # Real headless Chrome E2E + XSS verification (requires Chrome/Chromium)

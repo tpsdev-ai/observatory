@@ -8,12 +8,37 @@ import type {
 
 const VALID_ADAPTER_ID = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
+const DEFAULT_DETECT_TIMEOUT_MS = 2_000;
+
+export async function detectAdapterWithTimeout(
+  adapter: ConsoleAdapter,
+  timeoutMs = DEFAULT_DETECT_TIMEOUT_MS,
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const probe = Promise.resolve().then(() => adapter.detect());
+    const timeout = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), timeoutMs);
+    });
+    return Boolean(await Promise.race([probe, timeout]));
+  } catch {
+    return false;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 /**
  * Progressive capability registry for optional TPS / Bob / CLI adapters.
  * Core Flair views work with zero adapters registered.
  */
 export class AdapterRegistry {
   readonly #adapters = new Map<string, ConsoleAdapter>();
+  readonly #detectTimeoutMs: number;
+
+  constructor(opts?: { readonly detectTimeoutMs?: number }) {
+    this.#detectTimeoutMs = opts?.detectTimeoutMs ?? DEFAULT_DETECT_TIMEOUT_MS;
+  }
 
   register(adapter: ConsoleAdapter): void {
     if (!VALID_ADAPTER_ID.test(adapter.id)) {
@@ -33,26 +58,29 @@ export class AdapterRegistry {
     return [...this.#adapters.values()];
   }
 
+  async isAdapterActive(adapter: ConsoleAdapter): Promise<boolean> {
+    return detectAdapterWithTimeout(adapter, this.#detectTimeoutMs);
+  }
+
   async detectActive(): Promise<readonly AdapterCapabilityDto[]> {
-    const active: AdapterCapabilityDto[] = [];
-    for (const adapter of this.#adapters.values()) {
-      let available = false;
-      try {
-        available = Boolean(await adapter.detect());
-      } catch {
-        available = false;
-      }
-      if (available) {
-        active.push({
-          id: adapter.id,
-          label: adapter.label,
-          version: adapter.version,
-          description: adapter.description,
-          features: [...adapter.getFeatures()],
-        });
-      }
-    }
-    return active;
+    const results = await Promise.all(
+      [...this.#adapters.values()].map(async (adapter): Promise<AdapterCapabilityDto | null> => {
+        try {
+          const available = await detectAdapterWithTimeout(adapter, this.#detectTimeoutMs);
+          if (!available) return null;
+          return {
+            id: adapter.id,
+            label: adapter.label,
+            version: adapter.version,
+            description: adapter.description,
+            features: [...adapter.getFeatures()],
+          };
+        } catch {
+          return null;
+        }
+      }),
+    );
+    return results.filter((item): item is AdapterCapabilityDto => item !== null);
   }
 }
 

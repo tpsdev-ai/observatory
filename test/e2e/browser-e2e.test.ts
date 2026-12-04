@@ -164,14 +164,22 @@ describe("Headless Chrome Browser E2E & XSS Security Verification", () => {
         activeSessionMode === "nathan"
           ? {
               id: "e2e_sess_nathan",
-              oauthUser: { username: "heskew" },
-              oauth: { provider: "github" },
+              oauthUser: { providerUserId: "gh_uid_1001", username: "heskew" },
+              oauth: {
+                providerConfigId: "github",
+                provider: "github",
+                authTrust: "verified" as const,
+              },
             }
           : activeSessionMode === "alice"
             ? {
                 id: "e2e_sess_alice",
-                oauthUser: { username: "alice-gh" },
-                oauth: { provider: "github" },
+                oauthUser: { providerUserId: "gh_uid_2002", username: "alice-gh" },
+                oauth: {
+                  providerConfigId: "github",
+                  provider: "github",
+                  authTrust: "verified" as const,
+                },
               }
             : undefined;
 

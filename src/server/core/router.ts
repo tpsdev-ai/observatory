@@ -15,8 +15,8 @@ import {
 import type { ConsolePrincipal, FlairGateway, HttpRequestLike, HttpResponseLike } from "./types.js";
 
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
-const ALLOWED_VISIBILITIES = new Set(["org", "private"]);
-const ALLOWED_DURABILITIES = new Set(["permanent", "standard", "ephemeral"]);
+const ALLOWED_VISIBILITIES = new Set(["shared", "private"]);
+const ALLOWED_DURABILITIES = new Set(["permanent", "persistent", "standard", "ephemeral"]);
 const ALLOWED_MESSAGE_BOXES = new Set(["all", "inbox", "sent", "deadletter"]);
 const VALID_SOUL_KEY = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/;
 const VALID_EVENT_KIND = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/;
@@ -497,14 +497,20 @@ export function createApiRouter(deps: RouterDependencies) {
         });
         if (!contentRes.ok) return jsonResponse(400, { error: `content: ${contentRes.error}` });
 
-        const visibility = (body.data.visibility ?? "org") as string;
-        if (!ALLOWED_VISIBILITIES.has(visibility)) {
-          return jsonResponse(400, { error: 'visibility must be "org" or "private"' });
-        }
         const durability = (body.data.durability ?? "standard") as string;
         if (!ALLOWED_DURABILITIES.has(durability)) {
           return jsonResponse(400, {
-            error: 'durability must be "permanent", "standard", or "ephemeral"',
+            error: 'durability must be "permanent", "persistent", "standard", or "ephemeral"',
+          });
+        }
+        const defaultVisibility = durability === "ephemeral" ? "private" : "shared";
+        const visibility = (body.data.visibility ?? defaultVisibility) as string;
+        if (!ALLOWED_VISIBILITIES.has(visibility)) {
+          return jsonResponse(400, { error: 'visibility must be "shared" or "private"' });
+        }
+        if (durability === "ephemeral" && visibility !== "private") {
+          return jsonResponse(400, {
+            error: 'ephemeral memories must have visibility "private"',
           });
         }
         const tagsRes = sanitizeStringArray(body.data.tags, { maxItems: 20, maxItemLen: 48 });
@@ -512,8 +518,8 @@ export function createApiRouter(deps: RouterDependencies) {
 
         const created = await flair.createMemory(caller, {
           content: contentRes.value,
-          visibility: visibility as "org" | "private",
-          durability: durability as "permanent" | "standard" | "ephemeral",
+          visibility: visibility as "shared" | "private",
+          durability: durability as "permanent" | "persistent" | "standard" | "ephemeral",
           tags: tagsRes.value,
         });
         return jsonResponse(201, { memory: created });
@@ -552,20 +558,24 @@ export function createApiRouter(deps: RouterDependencies) {
         if (content && !content.ok)
           return jsonResponse(400, { error: `content: ${content.error}` });
 
-        let visibility: "org" | "private" | undefined;
+        let visibility: "shared" | "private" | undefined;
         if (body.data.visibility !== undefined) {
-          if (body.data.visibility !== "org" && body.data.visibility !== "private") {
-            return jsonResponse(400, { error: 'visibility must be "org" or "private"' });
+          if (body.data.visibility !== "shared" && body.data.visibility !== "private") {
+            return jsonResponse(400, { error: 'visibility must be "shared" or "private"' });
           }
           visibility = body.data.visibility;
         }
 
-        let durability: "permanent" | "standard" | "ephemeral" | undefined;
+        let durability: "permanent" | "persistent" | "standard" | "ephemeral" | undefined;
         if (body.data.durability !== undefined) {
           if (!ALLOWED_DURABILITIES.has(String(body.data.durability))) {
             return jsonResponse(400, { error: "invalid durability" });
           }
-          durability = body.data.durability as "permanent" | "standard" | "ephemeral";
+          durability = body.data.durability as
+            | "permanent"
+            | "persistent"
+            | "standard"
+            | "ephemeral";
         }
 
         const tags =
@@ -599,10 +609,16 @@ export function createApiRouter(deps: RouterDependencies) {
         const candId = decodeSegment(candActionMatch[1] ?? "");
         const action = candActionMatch[2];
         if (!candId) return jsonResponse(400, { error: "Invalid candidate id" });
+        const body = parseJsonBody(req, config.maxBodyBytes);
+        if (!body.ok) return jsonResponse(body.status, { error: body.error, code: "invalid_body" });
+        const rationaleRes = sanitizeBoundedString(body.data.rationale, { maxLen: 500 });
+        if (!rationaleRes.ok)
+          return jsonResponse(400, { error: `rationale: ${rationaleRes.error}` });
+        const rationale = rationaleRes.value || undefined;
         const result =
           action === "promote"
-            ? await flair.promoteMemoryCandidate(caller, candId)
-            : await flair.rejectMemoryCandidate(caller, candId);
+            ? await flair.promoteMemoryCandidate(caller, candId, rationale)
+            : await flair.rejectMemoryCandidate(caller, candId, rationale);
         if (!result) return jsonResponse(404, { error: "Memory candidate not found" });
         return jsonResponse(200, { candidate: result });
       }
@@ -774,7 +790,7 @@ export function createApiRouter(deps: RouterDependencies) {
         if (!adapter) {
           return jsonResponse(404, { error: "Adapter not found", code: "adapter_not_found" });
         }
-        const active = await adapter.detect();
+        const active = await adapters.isAdapterActive(adapter);
         if (!active) {
           return jsonResponse(404, { error: "Adapter inactive", code: "adapter_inactive" });
         }

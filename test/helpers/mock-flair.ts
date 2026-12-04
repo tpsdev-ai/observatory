@@ -1,14 +1,42 @@
-import { loadConfig, type ObservatoryConfig } from "../../src/server/core/config.js";
-import type { HttpRequestLike } from "../../src/server/core/types.js";
+import { randomUUID } from "node:crypto";
+import type { FlairServer } from "@tpsdev-ai/flair";
 import {
+  type LoadConfigOptions,
+  loadConfig,
+  type ObservatoryConfig,
+} from "../../src/server/core/config.js";
+import type { HttpRequestLike, OAuthTrustLevel } from "../../src/server/core/types.js";
+import type { FlairCallContext } from "../../src/server/flair/context.js";
+import {
+  type FlairSearchQuery,
   HarperFlairGateway,
-  type HarperFlairTables,
-  type HarperTableLike,
+  type SyncLogReadOnlyTable,
 } from "../../src/server/flair/gateway.js";
 
 type LooseRecord = Record<string, unknown>;
 
-export class MemoryHarperTable implements HarperTableLike {
+function matchesQuery(row: LooseRecord, query?: FlairSearchQuery): boolean {
+  if (!query?.conditions || query.conditions.length === 0) return true;
+  const op = query.operator === "or" ? "or" : "and";
+  const checks = query.conditions.map((c) => {
+    const attr = c.attribute ?? c.search_attribute;
+    const cmp = c.comparator ?? c.search_type ?? "equals";
+    const expected = c.value !== undefined ? c.value : c.search_value;
+    if (!attr) return true;
+    const actual = row[attr];
+    if (cmp === "contains") {
+      if (Array.isArray(actual)) return actual.includes(expected);
+      if (typeof actual === "string" && typeof expected === "string") {
+        return actual.includes(expected);
+      }
+      return false;
+    }
+    return actual === expected;
+  });
+  return op === "or" ? checks.some(Boolean) : checks.every(Boolean);
+}
+
+export class MemoryHarperTable implements SyncLogReadOnlyTable {
   readonly rows = new Map<string, LooseRecord>();
   failReads = false;
   readonly #pkField: string;
@@ -32,24 +60,549 @@ export class MemoryHarperTable implements HarperTableLike {
     if (!pk) throw new Error(`Missing primary key "${this.#pkField}"`);
     const copy = structuredClone(record);
     this.rows.set(pk, copy);
-    return copy;
+    return structuredClone(copy);
+  }
+
+  async patch(id: string, changes: LooseRecord): Promise<LooseRecord | null> {
+    const hit = this.rows.get(id);
+    if (!hit) return null;
+    const merged: LooseRecord = { ...structuredClone(hit), ...structuredClone(changes) };
+    this.rows.set(id, merged);
+    return structuredClone(merged);
   }
 
   async delete(id: string): Promise<boolean> {
     return this.rows.delete(id);
   }
 
-  async *search(): AsyncIterable<LooseRecord> {
+  async *search(query?: FlairSearchQuery): AsyncIterable<LooseRecord> {
     if (this.failReads) throw new Error("Simulated Harper table scan failure");
+    let count = 0;
     for (const row of this.rows.values()) {
+      if (!matchesQuery(row, query)) continue;
       yield structuredClone(row);
+      count += 1;
+      if (query?.limit !== undefined && count >= query.limit) break;
     }
   }
+}
+
+interface CtxAuth {
+  readonly kind: "internal" | "agent" | "unauthenticated";
+  readonly agentId?: string;
+  readonly isAdmin: boolean;
+}
+
+function readCtxAuth(ctx: FlairCallContext | undefined): CtxAuth {
+  if (!ctx) return { kind: "unauthenticated", isAdmin: false };
+  if (ctx.__flairInternal === true) {
+    return { kind: "internal", isAdmin: true };
+  }
+  const req = ctx.request;
+  if (req && typeof req.tpsAgent === "string" && req.tpsAgent.trim().length > 0) {
+    return {
+      kind: "agent",
+      agentId: req.tpsAgent.trim(),
+      isAdmin: req.tpsAgentIsAdmin === true,
+    };
+  }
+  return { kind: "unauthenticated", isAdmin: false };
+}
+
+function jsonResponse(status: number, body: LooseRecord): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+async function collectTable(
+  table: MemoryHarperTable,
+  query?: FlairSearchQuery,
+): Promise<LooseRecord[]> {
+  const out: LooseRecord[] = [];
+  for await (const row of table.search(query)) {
+    out.push(row);
+  }
+  return out;
+}
+
+function buildMockFlairServer(
+  tables: TestFlairHarness["tables"],
+  nowMs: () => number,
+): FlairServer {
+  const resources = new Map<string, { Resource: unknown }>();
+  const nowIso = () => new Date(nowMs()).toISOString();
+
+  class AgentResource {
+    #ctx?: FlairCallContext;
+    constructor(_target?: unknown, ctx?: FlairCallContext) {
+      this.#ctx = ctx;
+    }
+    static async getResource(_target: unknown, ctx: FlairCallContext) {
+      return new AgentResource(undefined, ctx);
+    }
+    static async get(id: string, _ctx?: FlairCallContext) {
+      return tables.Agent.get(id);
+    }
+    static async search(query?: FlairSearchQuery, _ctx?: FlairCallContext) {
+      return collectTable(tables.Agent, query);
+    }
+    async post(body: LooseRecord) {
+      const auth = readCtxAuth(this.#ctx);
+      if (!auth.isAdmin) return jsonResponse(403, { error: "admin_required" });
+      return tables.Agent.put(body);
+    }
+    static async patch(id: string, changes: LooseRecord, ctx?: FlairCallContext) {
+      const auth = readCtxAuth(ctx);
+      if (!auth.isAdmin) return jsonResponse(403, { error: "admin_required" });
+      const updated = await tables.Agent.patch(id, changes);
+      return updated ?? jsonResponse(404, { error: "not_found" });
+    }
+  }
+
+  class CredentialResource {
+    #ctx?: FlairCallContext;
+    constructor(_target?: unknown, ctx?: FlairCallContext) {
+      this.#ctx = ctx;
+    }
+    static async getResource(_target: unknown, ctx: FlairCallContext) {
+      return new CredentialResource(undefined, ctx);
+    }
+    static async get(id: string, ctx?: FlairCallContext) {
+      const auth = readCtxAuth(ctx);
+      const row = await tables.Credential.get(id);
+      if (!row) return null;
+      if (!auth.isAdmin && row.principalId !== auth.agentId) {
+        return jsonResponse(403, { error: "forbidden" });
+      }
+      return row;
+    }
+    static async search(query?: FlairSearchQuery, ctx?: FlairCallContext) {
+      const auth = readCtxAuth(ctx);
+      const rows = await collectTable(tables.Credential, query);
+      if (auth.isAdmin) return rows;
+      return rows.filter((r) => r.principalId === auth.agentId);
+    }
+    async post(body: LooseRecord) {
+      const auth = readCtxAuth(this.#ctx);
+      if (body.kind === "idp" && !auth.isAdmin) {
+        return jsonResponse(403, { error: "idp_mapping_admin_only" });
+      }
+      if (!auth.isAdmin && body.principalId !== auth.agentId) {
+        return jsonResponse(403, { error: "forbidden" });
+      }
+      return tables.Credential.put(body);
+    }
+    static async patch(id: string, changes: LooseRecord, ctx?: FlairCallContext) {
+      const auth = readCtxAuth(ctx);
+      const existing = await tables.Credential.get(id);
+      if (!existing) return jsonResponse(404, { error: "not_found" });
+      if (!auth.isAdmin && (existing.principalId !== auth.agentId || existing.kind === "idp")) {
+        return jsonResponse(403, { error: "idp_mapping_admin_only" });
+      }
+      return tables.Credential.patch(id, changes);
+    }
+    static async delete(id: string, ctx?: FlairCallContext) {
+      const auth = readCtxAuth(ctx);
+      const existing = await tables.Credential.get(id);
+      if (!existing) return jsonResponse(404, { error: "not_found" });
+      if (!auth.isAdmin && (existing.principalId !== auth.agentId || existing.kind === "idp")) {
+        return jsonResponse(403, { error: "idp_mapping_admin_only" });
+      }
+      return tables.Credential.delete(id);
+    }
+  }
+
+  class PresenceResource {
+    static async search(query?: FlairSearchQuery) {
+      return collectTable(tables.Presence, query);
+    }
+    async get() {
+      const rows = await collectTable(tables.Presence);
+      return rows.map((r) => ({ ...r, id: r.agentId }));
+    }
+  }
+
+  function canReadMemory(row: LooseRecord, auth: CtxAuth): boolean {
+    if (auth.isAdmin) return true;
+    if (!auth.agentId) return false;
+    if (row.agentId === auth.agentId) return true;
+    return row.visibility !== "private";
+  }
+
+  class MemoryResource {
+    #ctx?: FlairCallContext;
+    constructor(_target?: unknown, ctx?: FlairCallContext) {
+      this.#ctx = ctx;
+    }
+    static async getResource(_target: unknown, ctx: FlairCallContext) {
+      return new MemoryResource(undefined, ctx);
+    }
+    static async get(id: string, ctx?: FlairCallContext) {
+      const auth = readCtxAuth(ctx);
+      const row = await tables.Memory.get(id);
+      if (!row) return null;
+      if (!canReadMemory(row, auth)) return jsonResponse(404, { error: "not_found" });
+      return row;
+    }
+    static async search(query?: FlairSearchQuery, ctx?: FlairCallContext) {
+      const auth = readCtxAuth(ctx);
+      const rows = await collectTable(tables.Memory, query);
+      return rows.filter((r) => canReadMemory(r, auth));
+    }
+    async search(query?: FlairSearchQuery) {
+      return MemoryResource.search(query, this.#ctx);
+    }
+    async post(body: LooseRecord) {
+      const auth = readCtxAuth(this.#ctx);
+      if (auth.kind === "unauthenticated") return jsonResponse(401, { error: "unauthorized" });
+      const agentId = typeof body.agentId === "string" ? body.agentId : auth.agentId;
+      if (!auth.isAdmin && agentId !== auth.agentId) {
+        return jsonResponse(403, { error: "forbidden" });
+      }
+      const visibility = body.visibility ?? "shared";
+      if (visibility !== "shared" && visibility !== "private") {
+        return jsonResponse(400, {
+          error: "invalid_visibility",
+          message: `Invalid visibility "${String(visibility)}". Must be "shared" or "private".`,
+        });
+      }
+      const durability = body.durability ?? "standard";
+      if (durability === "ephemeral" && visibility !== "private") {
+        return jsonResponse(400, {
+          error: "ephemeral_must_be_private",
+          message: "Ephemeral memories must have visibility='private'",
+        });
+      }
+      const id = typeof body.id === "string" && body.id ? body.id : `mem_${randomUUID()}`;
+      const record: LooseRecord = {
+        id,
+        agentId,
+        content: String(body.content ?? ""),
+        visibility,
+        durability,
+        tags: Array.isArray(body.tags) ? body.tags : [],
+        archived: false,
+        provenance: {
+          source: "in-process",
+          verified: { principalId: auth.agentId ?? "internal" },
+        },
+        createdAt: nowIso(),
+        updatedAt: nowIso(),
+      };
+      return tables.Memory.put(record);
+    }
+    static async patch(id: string, changes: LooseRecord, ctx?: FlairCallContext) {
+      const auth = readCtxAuth(ctx);
+      const existing = await tables.Memory.get(id);
+      if (!existing) return jsonResponse(404, { error: "not_found" });
+      if (!auth.isAdmin && existing.agentId !== auth.agentId) {
+        return jsonResponse(403, { error: "forbidden" });
+      }
+      const nextVis = changes.visibility ?? existing.visibility ?? "shared";
+      const nextDur = changes.durability ?? existing.durability ?? "standard";
+      if (nextVis !== "shared" && nextVis !== "private") {
+        return jsonResponse(400, { error: "invalid_visibility" });
+      }
+      if (nextDur === "ephemeral" && nextVis !== "private") {
+        return jsonResponse(400, { error: "ephemeral_must_be_private" });
+      }
+      return tables.Memory.patch(id, { ...changes, updatedAt: nowIso() });
+    }
+  }
+
+  class MemoryArchiveResource {
+    #ctx?: FlairCallContext;
+    constructor(_target?: unknown, ctx?: FlairCallContext) {
+      this.#ctx = ctx;
+    }
+    async post(body: LooseRecord) {
+      const auth = readCtxAuth(this.#ctx);
+      const id = String(body.id ?? "");
+      const existing = await tables.Memory.get(id);
+      if (!existing) return jsonResponse(404, { error: "not_found" });
+      if (!auth.isAdmin && existing.agentId !== auth.agentId) {
+        return jsonResponse(403, { error: "forbidden" });
+      }
+      const archived = body.action !== "restore";
+      return tables.Memory.patch(id, { archived, updatedAt: nowIso() });
+    }
+  }
+
+  class SemanticSearchResource {
+    #ctx?: FlairCallContext;
+    constructor(_target?: unknown, ctx?: FlairCallContext) {
+      this.#ctx = ctx;
+    }
+    async post(body: LooseRecord) {
+      const auth = readCtxAuth(this.#ctx);
+      const q = String(body.q ?? "")
+        .trim()
+        .toLowerCase();
+      const limit = Number(body.limit ?? 10);
+      const tag = typeof body.tag === "string" ? body.tag : undefined;
+      const terms = q.split(/\s+/).filter(Boolean);
+      const rows = (await collectTable(tables.Memory)).filter((r) => {
+        if (r.archived === true) return false;
+        if (!canReadMemory(r, auth)) return false;
+        if (tag && (!Array.isArray(r.tags) || !r.tags.includes(tag))) return false;
+        return true;
+      });
+      const scored = rows
+        .map((r) => {
+          const hay =
+            `${String(r.content ?? "")} ${Array.isArray(r.tags) ? r.tags.join(" ") : ""}`.toLowerCase();
+          let score = 0;
+          for (const t of terms) {
+            if (hay.includes(t)) score += 1;
+          }
+          return { row: r, score };
+        })
+        .filter((s) => s.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, limit)
+        .map((s) => ({ ...s.row, _score: s.score / Math.max(terms.length, 1) }));
+      return { results: scored };
+    }
+  }
+
+  const MemoryCandidateResource = {
+    async get(id: string, ctx?: FlairCallContext) {
+      const auth = readCtxAuth(ctx);
+      const row = await tables.MemoryCandidate.get(id);
+      if (!row) return null;
+      if (!auth.isAdmin && row.agentId !== auth.agentId) {
+        return jsonResponse(403, { error: "forbidden" });
+      }
+      return row;
+    },
+    async search(query?: FlairSearchQuery, ctx?: FlairCallContext) {
+      const auth = readCtxAuth(ctx);
+      const rows = await collectTable(tables.MemoryCandidate, query);
+      if (auth.isAdmin) return rows;
+      return rows.filter((r) => r.agentId === auth.agentId);
+    },
+    async patch(id: string, changes: LooseRecord, ctx?: FlairCallContext) {
+      const auth = readCtxAuth(ctx);
+      if (!auth.isAdmin) return jsonResponse(403, { error: "admin_required" });
+      const existing = await tables.MemoryCandidate.get(id);
+      if (!existing) return jsonResponse(404, { error: "not_found" });
+      return tables.MemoryCandidate.patch(id, changes);
+    },
+  };
+
+  class PromoteMemoryCandidateResource {
+    #ctx?: FlairCallContext;
+    constructor(_target?: unknown, ctx?: FlairCallContext) {
+      this.#ctx = ctx;
+    }
+    async post(body: LooseRecord) {
+      const auth = readCtxAuth(this.#ctx);
+      if (!auth.isAdmin) return jsonResponse(403, { error: "admin_required" });
+      const candidateId = String(body.candidateId ?? "");
+      const cand = await tables.MemoryCandidate.get(candidateId);
+      if (!cand) return jsonResponse(404, { error: "not_found" });
+      if (cand.status !== "pending") {
+        return jsonResponse(409, { error: "candidate_not_pending" });
+      }
+      const memId = `mem_promoted_${randomUUID().slice(0, 8)}`;
+      await tables.Memory.put({
+        id: memId,
+        agentId: String(cand.agentId ?? auth.agentId ?? "system"),
+        content: String(cand.claim ?? cand.content ?? ""),
+        visibility: "shared",
+        durability: String(cand.durability ?? "standard"),
+        tags: Array.isArray(cand.tags) ? cand.tags : [],
+        archived: false,
+        createdAt: nowIso(),
+        updatedAt: nowIso(),
+      });
+      await tables.MemoryCandidate.patch(candidateId, {
+        status: "promoted",
+        promotedMemoryId: memId,
+        reviewerId: String(body.reviewerId ?? auth.agentId ?? ""),
+        reviewRationale: String(body.rationale ?? ""),
+        decidedAt: nowIso(),
+      });
+      return { promoted: true, candidateId, memoryId: memId };
+    }
+  }
+
+  class SoulResource {
+    #ctx?: FlairCallContext;
+    constructor(_target?: unknown, ctx?: FlairCallContext) {
+      this.#ctx = ctx;
+    }
+    static async getResource(_target: unknown, ctx: FlairCallContext) {
+      return new SoulResource(undefined, ctx);
+    }
+    static async get(id: string) {
+      return tables.Soul.get(id);
+    }
+    static async search(query?: FlairSearchQuery) {
+      return collectTable(tables.Soul, query);
+    }
+    async post(body: LooseRecord) {
+      const auth = readCtxAuth(this.#ctx);
+      // Matches Flair's real soul-write-policy.ts: agent/admin in-process contexts are refused.
+      if (auth.kind !== "internal") {
+        return jsonResponse(403, {
+          error: "soul_write_requires_operator",
+          message:
+            "Soul writes require operator credentials; agent/admin in-process writes are refused by Flair policy",
+        });
+      }
+      return tables.Soul.put({ ...body, updatedAt: nowIso() });
+    }
+    static async patch(id: string, changes: LooseRecord, ctx?: FlairCallContext) {
+      const auth = readCtxAuth(ctx);
+      if (auth.kind !== "internal") {
+        return jsonResponse(403, {
+          error: "soul_write_requires_operator",
+          message:
+            "Soul writes require operator credentials; agent/admin in-process writes are refused by Flair policy",
+        });
+      }
+      return tables.Soul.patch(id, { ...changes, updatedAt: nowIso() });
+    }
+  }
+
+  const OrgSkillAssignmentResource = {
+    async search(query?: FlairSearchQuery) {
+      return collectTable(tables.OrgSkillAssignment, query);
+    },
+  };
+
+  const RelationshipResource = {
+    async search(query?: FlairSearchQuery, ctx?: FlairCallContext) {
+      const auth = readCtxAuth(ctx);
+      const rows = await collectTable(tables.Relationship, query);
+      if (auth.isAdmin) return rows;
+      return rows.filter((r) => r.agentId === auth.agentId);
+    },
+  };
+
+  const MessageResource = {
+    async get(id: string, ctx?: FlairCallContext) {
+      const auth = readCtxAuth(ctx);
+      const row = await tables.Message.get(id);
+      if (!row) return null;
+      if (!auth.isAdmin && row.from !== auth.agentId && row.to !== auth.agentId) {
+        return jsonResponse(403, { error: "forbidden" });
+      }
+      return row;
+    },
+    async search(query?: FlairSearchQuery, ctx?: FlairCallContext) {
+      const auth = readCtxAuth(ctx);
+      const rows = await collectTable(tables.Message, query);
+      if (auth.isAdmin) return rows;
+      return rows.filter((r) => r.from === auth.agentId || r.to === auth.agentId);
+    },
+  };
+
+  class MessageAckResource {
+    #ctx?: FlairCallContext;
+    constructor(_target?: unknown, ctx?: FlairCallContext) {
+      this.#ctx = ctx;
+    }
+    async post(body: LooseRecord) {
+      const auth = readCtxAuth(this.#ctx);
+      const id = String(body.id ?? "");
+      const msg = await tables.Message.get(id);
+      if (!msg) return jsonResponse(404, { error: "not_found" });
+      if (msg.to !== auth.agentId) {
+        return jsonResponse(403, {
+          error: "not_recipient",
+          message: "Only the message recipient can acknowledge delivery",
+        });
+      }
+      return tables.Message.patch(id, { state: "consumed", consumedAt: nowIso() });
+    }
+  }
+
+  class OrgEventResource {
+    #ctx?: FlairCallContext;
+    constructor(_target?: unknown, ctx?: FlairCallContext) {
+      this.#ctx = ctx;
+    }
+    static async getResource(_target: unknown, ctx: FlairCallContext) {
+      return new OrgEventResource(undefined, ctx);
+    }
+    static async get(id: string) {
+      return tables.OrgEvent.get(id);
+    }
+    static async search(query?: FlairSearchQuery) {
+      return collectTable(tables.OrgEvent, query);
+    }
+    async post(body: LooseRecord) {
+      const auth = readCtxAuth(this.#ctx);
+      if (!auth.isAdmin && body.authorId !== auth.agentId) {
+        return jsonResponse(403, { error: "forbidden" });
+      }
+      return tables.OrgEvent.put({ ...body, createdAt: nowIso() });
+    }
+  }
+
+  const WorkspaceStateResource = {
+    async search(query?: FlairSearchQuery, ctx?: FlairCallContext) {
+      const auth = readCtxAuth(ctx);
+      const rows = await collectTable(tables.WorkspaceState, query);
+      if (auth.isAdmin) return rows;
+      return rows.filter((r) => r.agentId === auth.agentId);
+    },
+  };
+
+  const InstanceResource = {
+    async search(query?: FlairSearchQuery, ctx?: FlairCallContext) {
+      const auth = readCtxAuth(ctx);
+      if (!auth.isAdmin) return jsonResponse(403, { error: "admin_required" });
+      return collectTable(tables.Instance, query);
+    },
+  };
+
+  const PeerResource = {
+    async search(query?: FlairSearchQuery, ctx?: FlairCallContext) {
+      const auth = readCtxAuth(ctx);
+      if (!auth.isAdmin) return jsonResponse(403, { error: "admin_required" });
+      return collectTable(tables.Peer, query);
+    },
+  };
+
+  const FederationRetryResource = {
+    async search(query?: FlairSearchQuery, ctx?: FlairCallContext) {
+      const auth = readCtxAuth(ctx);
+      if (!auth.isAdmin) return jsonResponse(403, { error: "admin_required" });
+      return collectTable(tables.FederationRetry, query);
+    },
+  };
+
+  resources.set("Agent", { Resource: AgentResource });
+  resources.set("Credential", { Resource: CredentialResource });
+  resources.set("Presence", { Resource: PresenceResource });
+  resources.set("Memory", { Resource: MemoryResource });
+  resources.set("MemoryArchive", { Resource: MemoryArchiveResource });
+  resources.set("SemanticSearch", { Resource: SemanticSearchResource });
+  resources.set("MemoryCandidate", { Resource: MemoryCandidateResource });
+  resources.set("PromoteMemoryCandidate", { Resource: PromoteMemoryCandidateResource });
+  resources.set("Soul", { Resource: SoulResource });
+  resources.set("OrgSkillAssignment", { Resource: OrgSkillAssignmentResource });
+  resources.set("Relationship", { Resource: RelationshipResource });
+  resources.set("Message", { Resource: MessageResource });
+  resources.set("MessageAck", { Resource: MessageAckResource });
+  resources.set("OrgEvent", { Resource: OrgEventResource });
+  resources.set("WorkspaceState", { Resource: WorkspaceStateResource });
+  resources.set("Instance", { Resource: InstanceResource });
+  resources.set("Peer", { Resource: PeerResource });
+  resources.set("FederationRetry", { Resource: FederationRetryResource });
+
+  return { resources } as unknown as FlairServer;
 }
 
 export interface TestFlairHarness {
   readonly nowMs: number;
   readonly config: ObservatoryConfig;
+  readonly server: FlairServer;
   readonly tables: {
     readonly Agent: MemoryHarperTable;
     readonly Credential: MemoryHarperTable;
@@ -72,16 +625,31 @@ export interface TestFlairHarness {
 
 export const XSS_PAYLOAD = `<img src=x onerror="window.__xssExecuted=true"><script>window.__xssExecuted=true</script>`;
 
+export const TEST_CSRF_SECRET = "test-csrf-secret-at-least-32-characters-long-0123456789";
+
+export const TEST_UID = {
+  nathan: "gh_uid_1001",
+  alice: "gh_uid_2002",
+  legacyFounder: "gh_uid_3003",
+  revoked: "gh_uid_4004",
+  ghost: "gh_uid_5005",
+  suspended: "gh_uid_6006",
+} as const;
+
 export function createTestFlairHarness(
   envOverrides?: Record<string, string | undefined>,
+  configOpts?: LoadConfigOptions,
 ): TestFlairHarness {
   const nowMs = Date.parse("2026-12-03T20:00:00.000Z");
-  const config = loadConfig({
-    OBSERVATORY_BASE_PATH: "/obs",
-    OBSERVATORY_OAUTH_PROVIDERS: "github",
-    OBSERVATORY_CSRF_SECRET: "test-csrf-secret-at-least-32-characters-long-0123456789",
-    ...envOverrides,
-  });
+  const config = loadConfig(
+    {
+      OBSERVATORY_BASE_PATH: "/obs",
+      OBSERVATORY_OAUTH_PROVIDERS: "github",
+      OBSERVATORY_CSRF_SECRET: TEST_CSRF_SECRET,
+      ...envOverrides,
+    },
+    configOpts,
+  );
 
   const tables = {
     Agent: new MemoryHarperTable("id", [
@@ -90,12 +658,24 @@ export function createTestFlairHarness(
         name: "Nathan",
         displayName: "Nathan H",
         kind: "human",
-        role: "founder",
+        role: "admin",
         status: "active",
         admin: true,
         runtime: "human",
         publicKey: "aa11bb22cc33dd44ee55ff6677889900aa11bb22cc33dd44ee55ff6677889900",
         createdAt: "2026-01-10T00:00:00.000Z",
+      },
+      {
+        id: "legacy-founder",
+        name: "LegacyFounder",
+        displayName: "Legacy Founder (Non-Admin Role)",
+        kind: "human",
+        role: "founder",
+        status: "active",
+        admin: true, // Legacy flag WITHOUT role:"admin" — Flair does NOT treat this as admin
+        runtime: "human",
+        publicKey: "1111bb22cc33dd44ee55ff6677889900aa11bb22cc33dd44ee55ff6677889900",
+        createdAt: "2026-01-11T00:00:00.000Z",
       },
       {
         id: "alice",
@@ -156,6 +736,17 @@ export function createTestFlairHarness(
         publicKey: "ff11bb22cc33dd44ee55ff6677889900aa11bb22cc33dd44ee55ff6677889900",
         createdAt: "2026-01-20T00:00:00.000Z",
       },
+      {
+        id: "suspended-bot",
+        name: "Suspended",
+        displayName: "Suspended Bot",
+        kind: "agent",
+        role: "engineer",
+        status: "suspended",
+        admin: false,
+        publicKey: "9911bb22cc33dd44ee55ff6677889900aa11bb22cc33dd44ee55ff6677889900",
+        createdAt: "2026-01-21T00:00:00.000Z",
+      },
     ]),
     Credential: new MemoryHarperTable("id", [
       {
@@ -165,7 +756,7 @@ export function createTestFlairHarness(
         label: "GitHub (heskew)",
         status: "active",
         idpProvider: "github",
-        idpSubject: "heskew",
+        idpSubject: TEST_UID.nathan,
         idpEmail: "nathan@tps.dev",
         createdAt: "2026-02-10T00:00:00.000Z",
       },
@@ -186,7 +777,27 @@ export function createTestFlairHarness(
         label: "GitHub (alice-gh)",
         status: "active",
         idpProvider: "github",
-        idpSubject: "alice-gh",
+        idpSubject: TEST_UID.alice,
+        createdAt: "2026-02-12T00:00:00.000Z",
+      },
+      {
+        id: "cred_tok_alice",
+        principalId: "alice",
+        kind: "bearer-token",
+        label: "Alice Personal Token",
+        status: "active",
+        tokenPrefix: "flair_at_",
+        tokenHash: "ALICE_TOKEN_HASH_SECRET",
+        createdAt: "2026-02-12T01:00:00.000Z",
+      },
+      {
+        id: "cred_idp_github_legacy",
+        principalId: "legacy-founder",
+        kind: "idp",
+        label: "GitHub (legacy-founder)",
+        status: "active",
+        idpProvider: "github",
+        idpSubject: TEST_UID.legacyFounder,
         createdAt: "2026-02-12T00:00:00.000Z",
       },
       {
@@ -196,7 +807,7 @@ export function createTestFlairHarness(
         label: "Old revoked login",
         status: "revoked",
         idpProvider: "github",
-        idpSubject: "revoked-gh",
+        idpSubject: TEST_UID.revoked,
         createdAt: "2026-02-12T00:00:00.000Z",
       },
       {
@@ -206,7 +817,17 @@ export function createTestFlairHarness(
         label: "Deactivated bot login",
         status: "active",
         idpProvider: "github",
-        idpSubject: "ghost-gh",
+        idpSubject: TEST_UID.ghost,
+        createdAt: "2026-02-12T00:00:00.000Z",
+      },
+      {
+        id: "cred_idp_github_suspended",
+        principalId: "suspended-bot",
+        kind: "idp",
+        label: "Suspended bot login",
+        status: "active",
+        idpProvider: "github",
+        idpSubject: TEST_UID.suspended,
         createdAt: "2026-02-12T00:00:00.000Z",
       },
     ]),
@@ -236,10 +857,10 @@ export function createTestFlairHarness(
     ]),
     Memory: new MemoryHarperTable("id", [
       {
-        id: "mem_org_1",
+        id: "mem_shared_1",
         agentId: "flint",
         content: "Deploy runs at 0200 UTC after green CI and audit gate.",
-        visibility: "org",
+        visibility: "shared",
         durability: "permanent",
         tags: ["ops", "deploy"],
         archived: false,
@@ -273,7 +894,7 @@ export function createTestFlairHarness(
         id: "mem_xss",
         agentId: "kern",
         content: `Security test memory: ${XSS_PAYLOAD}`,
-        visibility: "org",
+        visibility: "shared",
         durability: "standard",
         tags: ["xss-test"],
         archived: false,
@@ -285,12 +906,12 @@ export function createTestFlairHarness(
       {
         id: "cand_1",
         agentId: "flint",
-        content: "Always bind CSRF tokens to session ID with HMAC-SHA256.",
+        claim: "Always bind CSRF tokens to session ID with HMAC-SHA256.",
         status: "pending",
         durability: "permanent",
         tags: ["security"],
-        reason: "Recurring review rule",
-        createdAt: "2026-12-03T15:00:00.000Z",
+        scopeTag: "observatory",
+        generatedAt: "2026-12-03T15:00:00.000Z",
       },
     ]),
     Soul: new MemoryHarperTable("id", [
@@ -313,20 +934,30 @@ export function createTestFlairHarness(
       {
         id: "skill_1",
         agentId: "flint",
-        skillId: "harper-security-review",
-        scope: "org",
+        skillName: "harper-security-review",
+        priority: 10,
         status: "active",
         updatedAt: "2026-12-01T00:00:00.000Z",
       },
     ]),
     Relationship: new MemoryHarperTable("id", [
       {
-        id: "rel_1",
-        fromId: "flint",
-        toId: "kern",
-        kind: "reviewer",
-        weight: 0.9,
+        id: "rel_flint_1",
+        agentId: "flint",
+        subject: "flint",
+        predicate: "reviews_with",
+        object: "kern",
+        confidence: 0.9,
         updatedAt: "2026-12-01T00:00:00.000Z",
+      },
+      {
+        id: "rel_alice_1",
+        agentId: "alice",
+        subject: "alice",
+        predicate: "maintains",
+        object: "observatory",
+        confidence: 0.95,
+        updatedAt: "2026-12-02T00:00:00.000Z",
       },
     ]),
     Message: new MemoryHarperTable("id", [
@@ -384,17 +1015,30 @@ export function createTestFlairHarness(
     ]),
     WorkspaceState: new MemoryHarperTable("id", [
       {
-        id: "ws_1",
+        id: "ws_flint_1",
         agentId: "flint",
         ref: "feat/console-rework",
         provider: "git",
         taskId: "obs-v2",
         phase: "implementing",
-        summary: "Building Preact tactical console and Harper BFF",
+        summary: "FLINT_PRIVATE_WORKSPACE: Building Preact tactical console and Harper BFF",
         filesChanged: ["src/server/index.ts", "src/ui/app.tsx"],
         entities: ["repo:tpsdev-ai/observatory"],
         timestamp: "2026-12-03T19:45:00.000Z",
         createdAt: "2026-12-03T19:45:00.000Z",
+      },
+      {
+        id: "ws_alice_1",
+        agentId: "alice",
+        ref: "feat/alice-branch",
+        provider: "git",
+        taskId: "alice-task",
+        phase: "testing",
+        summary: "ALICE_OWN_WORKSPACE: Testing console UX",
+        filesChanged: ["src/ui/app.tsx"],
+        entities: ["repo:tpsdev-ai/observatory"],
+        timestamp: "2026-12-03T19:50:00.000Z",
+        createdAt: "2026-12-03T19:50:00.000Z",
       },
     ]),
     Instance: new MemoryHarperTable("id", [
@@ -402,7 +1046,7 @@ export function createTestFlairHarness(
         id: "inst_rockit_hub",
         name: "rockit-hub",
         role: "hub",
-        publicUrl: "https://flair.example.com",
+        fabricEndpoint: "https://flair.example.com",
         flairVersion: "0.63.1",
         harperVersion: "5.3.6",
         createdAt: "2026-01-01T00:00:00.000Z",
@@ -412,7 +1056,7 @@ export function createTestFlairHarness(
       {
         id: "peer_spoke_1",
         name: "anvil-spoke",
-        url: "javascript:alert(1)", // Adversarial URL to verify SafeLink refuses non-http(s)
+        endpoint: "javascript:alert(1)", // Adversarial URL to verify SafeLink refuses non-http(s)
         status: "active",
         lastSyncAt: "2026-12-03T19:50:00.000Z",
         direction: "pull",
@@ -443,23 +1087,33 @@ export function createTestFlairHarness(
     ]),
   };
 
+  const server = buildMockFlairServer(tables, () => nowMs);
   const gateway = new HarperFlairGateway({
-    getTables: () => tables as unknown as HarperFlairTables,
+    server,
     config,
+    getSyncLogTable: () => tables.SyncLog,
     now: () => nowMs,
   });
 
-  return { nowMs, config, tables, gateway };
+  return { nowMs, config, server, tables, gateway };
 }
 
 export function makeOAuthReq(
   method: string,
   url: string,
   opts?: {
-    readonly oauthUser?: { readonly username: string };
+    readonly oauthUser?: {
+      readonly providerUserId?: string | number;
+      readonly username?: string;
+      readonly login?: string;
+      readonly email?: string;
+    };
+    readonly providerConfigId?: string;
     readonly provider?: string;
+    readonly authTrust?: OAuthTrustLevel;
     readonly sessionId?: string;
     readonly csrfToken?: string;
+    readonly devToken?: string;
     readonly origin?: string | null;
     readonly secFetchSite?: string;
     readonly host?: string;
@@ -482,8 +1136,11 @@ export function makeOAuthReq(
         : {}),
     ...(opts?.secFetchSite ? { "sec-fetch-site": opts.secFetchSite } : {}),
     ...(opts?.csrfToken ? { "x-tps-csrf": opts.csrfToken } : {}),
+    ...(opts?.devToken ? { "x-tps-dev-token": opts.devToken } : {}),
     ...(opts?.headers ?? {}),
   };
+
+  const sessionKey = String(opts?.oauthUser?.providerUserId ?? opts?.oauthUser?.username ?? "anon");
 
   return {
     method,
@@ -492,9 +1149,13 @@ export function makeOAuthReq(
     remoteAddress: opts?.remoteAddress ?? "203.0.113.10",
     session: opts?.oauthUser
       ? {
-          id: opts.sessionId ?? `sess_${opts.oauthUser.username}`,
+          id: opts.sessionId ?? `sess_${sessionKey}`,
           oauthUser: opts.oauthUser,
-          oauth: { provider: opts.provider ?? "github" },
+          oauth: {
+            providerConfigId: opts.providerConfigId ?? opts.provider ?? "github",
+            provider: opts.provider ?? opts.providerConfigId ?? "github",
+            ...(opts.authTrust ? { authTrust: opts.authTrust } : { authTrust: "verified" }),
+          },
         }
       : undefined,
     rawBody: opts?.rawBody,

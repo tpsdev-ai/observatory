@@ -7,7 +7,7 @@ import { createApiRouter } from "../../src/server/core/router.js";
 import { jsonResponse, mintCsrfToken } from "../../src/server/core/security.js";
 import type { HttpResponseLike } from "../../src/server/core/types.js";
 import { createStaticAssetServer } from "../../src/server/static/assets.js";
-import { createTestFlairHarness, makeOAuthReq } from "../helpers/mock-flair.js";
+import { createTestFlairHarness, makeOAuthReq, TEST_UID } from "../helpers/mock-flair.js";
 
 function mustResponse(res: HttpResponseLike | null): HttpResponseLike {
   if (!res) throw new Error("Expected non-null HTTP response");
@@ -21,7 +21,7 @@ function parseBody<T>(res: HttpResponseLike | null): T {
 }
 
 describe("BFF API functional flows", () => {
-  test("authenticated admin session flow, overview, agents, memory/recall, candidates, soul, mail ack, events, ops", async () => {
+  test("authenticated admin session flow, overview, agents, memory/recall, candidates, soul policy, mail ack, events, ops", async () => {
     const harness = createTestFlairHarness();
     const adapters = new AdapterRegistry();
     adapters.register({
@@ -41,11 +41,11 @@ describe("BFF API functional flows", () => {
       now: () => harness.nowMs,
     });
 
+    const nathanOAuth = { providerUserId: TEST_UID.nathan, username: "heskew" };
+
     // 1. Session handshake returns principal + CSRF token (never raw secrets)
     const sessRes = mustResponse(
-      await route(
-        makeOAuthReq("GET", "/obs/api/auth/session", { oauthUser: { username: "heskew" } }),
-      ),
+      await route(makeOAuthReq("GET", "/obs/api/auth/session", { oauthUser: nathanOAuth })),
     );
     expect(sessRes.status).toBe(200);
     const sess = parseBody<{
@@ -59,11 +59,11 @@ describe("BFF API functional flows", () => {
     expect(sess.principal.id).toBe("nathan");
     expect(sess.principal.admin).toBe(true);
     const csrf = sess.csrfToken;
-    expect(csrf).toBe(mintCsrfToken(harness.config.csrfSecret, "sess_heskew"));
+    expect(csrf).toBe(mintCsrfToken(harness.config.csrfSecret, `sess_${TEST_UID.nathan}`));
 
     const nathanReq = (method: string, url: string, body?: unknown) =>
       makeOAuthReq(method, url, {
-        oauthUser: { username: "heskew" },
+        oauthUser: nathanOAuth,
         csrfToken: csrf,
         body,
       });
@@ -82,12 +82,17 @@ describe("BFF API functional flows", () => {
     expect(ovRes.status).toBe(200);
     const ov = parseBody<{
       stats: { activeOnline: number; idleCount: number; staleCount: number; deadLetters: number };
+      sectors: { coding: number; reviewing: number; idle: number; stale: number };
       roster: Array<{ id: string; presence?: { status: string } }>;
     }>(ovRes);
     expect(ov.stats.activeOnline).toBe(1);
     expect(ov.stats.idleCount).toBe(1);
     expect(ov.stats.staleCount).toBe(1);
     expect(ov.stats.deadLetters).toBe(1);
+    expect(ov.sectors.coding).toBe(1);
+    expect(ov.sectors.reviewing).toBe(0);
+    expect(ov.sectors.idle).toBe(1);
+    expect(ov.sectors.stale).toBe(1);
     expect(ov.roster.find((r) => r.id === "sherlock")?.presence?.status).toBe("stale");
 
     // 4. Register a new principal + deactivate/reactivate
@@ -110,13 +115,13 @@ describe("BFF API functional flows", () => {
     expect(deactRes.status).toBe(200);
     expect(parseBody<{ agent: { status: string } }>(deactRes).agent.status).toBe("deactivated");
 
-    // 5. Link IdP credential + revoke + delete
+    // 5. Link IdP credential + atomic partial patch + delete
     const linkRes = mustResponse(
       await route(
         nathanReq("POST", "/obs/api/credentials/idp", {
           principalId: "scout-9",
           idpProvider: "github",
-          idpSubject: "scout-gh",
+          idpSubject: "gh_uid_scout9",
           label: "Scout GH",
         }),
       ),
@@ -133,20 +138,23 @@ describe("BFF API functional flows", () => {
     const delCredRes = await route(nathanReq("DELETE", `/obs/api/credentials/${credId}`));
     expect(delCredRes?.status).toBe(200);
 
-    // 6. Write memory, recall, edit, archive
+    // 6. Write memory (shared visibility), recall, edit, archive via MemoryArchive
     const writeMemRes = mustResponse(
       await route(
         nathanReq("POST", "/obs/api/memories", {
           content: "Zero-trust OAuth gateway verified for Fabric deploys.",
-          visibility: "org",
+          visibility: "shared",
           durability: "permanent",
           tags: ["security", "fabric"],
         }),
       ),
     );
     expect(writeMemRes.status).toBe(201);
-    const createdMem = parseBody<{ memory: { id: string; agentId: string } }>(writeMemRes).memory;
+    const createdMem = parseBody<{ memory: { id: string; agentId: string; visibility: string } }>(
+      writeMemRes,
+    ).memory;
     expect(createdMem.agentId).toBe("nathan");
+    expect(createdMem.visibility).toBe("shared");
 
     const recallRes = mustResponse(
       await route(
@@ -172,35 +180,47 @@ describe("BFF API functional flows", () => {
     expect(archRes.status).toBe(200);
     expect(parseBody<{ memory: { archived: boolean } }>(archRes).memory.archived).toBe(true);
 
-    // 7. Promote memory candidate
+    // 7. Promote memory candidate via Flair's PromoteMemoryCandidate with rationale
     const candList = await route(nathanReq("GET", "/obs/api/candidates"));
     expect(candList?.status).toBe(200);
     const promoRes = mustResponse(
-      await route(nathanReq("POST", "/obs/api/candidates/cand_1/promote")),
+      await route(
+        nathanReq("POST", "/obs/api/candidates/cand_1/promote", {
+          rationale: "Verified in security review",
+        }),
+      ),
     );
     expect(promoRes.status).toBe(200);
-    expect(parseBody<{ candidate: { status: string } }>(promoRes).candidate.status).toBe(
-      "promoted",
-    );
+    const promoted = parseBody<{ candidate: { status: string; reason?: string } }>(
+      promoRes,
+    ).candidate;
+    expect(promoted.status).toBe("promoted");
+    expect(promoted.reason).toBe("Verified in security review");
 
-    // 8. Soul upsert & skills
-    const soulPut = await route(
-      nathanReq("PUT", "/obs/api/soul/principles", { value: "Verify every trust boundary." }),
+    // 8. Soul read & write — writes route through Flair's Soul resource which enforces soul_write_requires_operator (403)
+    const soulGet = await route(nathanReq("GET", "/obs/api/soul"));
+    expect(soulGet?.status).toBe(200);
+    const soulPut = mustResponse(
+      await route(
+        nathanReq("PUT", "/obs/api/soul/principles", { value: "Verify every trust boundary." }),
+      ),
     );
-    expect(soulPut?.status).toBe(200);
+    expect(soulPut.status).toBe(403);
+    expect(parseBody<{ code: string }>(soulPut).code).toBe("soul_write_requires_operator");
+
     const skillsRes = await route(nathanReq("GET", "/obs/api/skills"));
     expect(skillsRes?.status).toBe(200);
+    const skills = parseBody<{ skills: Array<{ skillId: string }> }>(skillsRes).skills;
+    expect(skills[0]?.skillId).toBe("harper-security-review");
 
-    // 9. Relay message ack (absorbing consumed + 409 on dead-letter)
+    // 9. Relay message ack via Flair's MessageAck (recipient allowed; non-recipient refused)
     const ackRes = mustResponse(
       await route(nathanReq("POST", "/obs/api/messages/msg_nathan_flint/ack")),
     );
     expect(ackRes.status).toBe(200);
     expect(parseBody<{ message: { state: string } }>(ackRes).message.state).toBe("consumed");
-    const ackAgain = await route(nathanReq("POST", "/obs/api/messages/msg_nathan_flint/ack"));
-    expect(ackAgain?.status).toBe(200);
-    const deadAck = await route(nathanReq("POST", "/obs/api/messages/msg_dead_letter/ack"));
-    expect(deadAck?.status).toBe(409);
+    const nonRecipientAck = await route(nathanReq("POST", "/obs/api/messages/msg_dead_letter/ack"));
+    expect(nonRecipientAck?.status).toBe(403);
 
     // 10. Events, workspaces, federation, instance ops, adapter dispatch
     const evtCreate = await route(

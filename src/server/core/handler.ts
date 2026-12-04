@@ -1,5 +1,4 @@
-import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createStaticAssetServer, type StaticAssetServer } from "../static/assets.js";
 import type { AdapterRegistry } from "./adapters.js";
@@ -9,11 +8,13 @@ import type { FlairGateway, HttpRequestLike, HttpResponseLike } from "./types.js
 
 export function resolveUiDistDir(): string {
   const here = dirname(fileURLToPath(import.meta.url));
-  // Compiled: dist/server/core/handler.js -> dist/ui
-  const compiled = resolve(here, "..", "..", "ui");
-  if (existsSync(compiled)) return compiled;
-  // Dev/source: src/server/core/handler.ts -> dist/ui
-  return resolve(here, "..", "..", "..", "dist", "ui");
+  const rootParent = resolve(here, "..", "..");
+  // Compiled layout: dist/server/core/handler.js -> dist/ui
+  if (basename(rootParent) === "dist") {
+    return resolve(rootParent, "ui");
+  }
+  // Source layout: src/server/core/handler.ts -> dist/ui
+  return resolve(rootParent, "..", "dist", "ui");
 }
 
 export interface ConsoleHandlerOptions {

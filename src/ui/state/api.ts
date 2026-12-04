@@ -29,10 +29,7 @@ export interface ApiClient {
  * Never persists credentials or CSRF tokens to localStorage/sessionStorage —
  * CSRF token lives strictly in JS memory for the active page session.
  */
-export function createApiClient(
-  basePath = detectBasePath(),
-  fetchFn: typeof fetch = globalThis.fetch.bind(globalThis),
-): ApiClient {
+export function createApiClient(basePath = detectBasePath(), fetchFn?: typeof fetch): ApiClient {
   let csrfToken: string | null = null;
   const apiBase = `${basePath.replace(/\/+$/, "")}/api`;
 
@@ -68,7 +65,8 @@ export function createApiClient(
       }
     }
 
-    const res = await fetchFn(url.pathname + url.search, {
+    const activeFetch = fetchFn ?? globalThis.fetch;
+    const res = await activeFetch(url.pathname + url.search, {
       method,
       credentials: "same-origin",
       headers,
