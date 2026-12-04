@@ -1,13 +1,21 @@
 {
   "compilerOptions": {
     "target": "ES2022",
-    "module": "ESNext",
-    "moduleResolution": "bundler",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
     "strict": true,
-    "outDir": "dist",
-    "rootDir": ".",
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": false,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "outDir": "dist/server",
+    "rootDir": "src/server",
     "declaration": true,
-    "skipLibCheck": true
+    "sourceMap": true,
+    "skipLibCheck": true,
+    "types": ["node"]
   },
-  "include": ["resources/**/*", "schemas/**/*"]
+  "include": ["src/server/**/*"]
 }

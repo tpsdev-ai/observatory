@@ -1,17 +1,10 @@
 name: tps-observatory
 rest: true
 
-http:
-  port: 9927
-
-graphqlSchema:
-  files: schemas/*.graphql
+# Co-hosted Harper v5 component alongside @tpsdev-ai/flair.
+# Exposes NO raw @export tables and shares the host's HTTP listener and
+# @harperfast/oauth session middleware. Mounts all HTTP routes (BFF API +
+# CSP-hardened static SPA) under OBSERVATORY_BASE_PATH (default: /obs).
 
 jsResource:
-  files: dist/resources/*.js
-
-authentication:
-  authorizeLocal: false   # Observatory is public-read; IngestEvents uses Ed25519
-
-static:
-  path: ui
+  files: dist/server/index.js
